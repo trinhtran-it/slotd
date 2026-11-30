@@ -96,7 +96,8 @@ API's availability to the broker's anyway.
   time it takes to publish 100 messages (single-digit ms locally; capped by a 30s batch
   timeout). Batches finish even during shutdown, because they run on a context detached
   from the shutdown signal.
-- **Housekeeping:** published rows accumulate. A periodic purge (published rows older than
-  N days) joins the Phase 4 scheduler, alongside the idempotency-key purge.
+- **Housekeeping:** published rows accumulate. The hourly `purge_outbox` job (ADR-004)
+  deletes published rows after 7 days and inbox rows after 14. Inbox rows must outlive the
+  stream's 7-day retention, since until then an event can still be redelivered.
 - **Extra write per change:** one small insert in the same transaction. That's negligible
   next to the exclusion-constraint check the hold already pays for.

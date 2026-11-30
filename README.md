@@ -5,9 +5,9 @@
 A booking engine in Go that guarantees no double bookings under concurrency, with a
 transactional outbox, a Postgres-backed delayed-job scheduler and end-to-end observability.
 
-> **Status:** Phase 3 (events): every booking change publishes an event through a
-> transactional outbox to NATS JetStream; a notifier applies each event's effect once.
-> The delayed-job scheduler comes next.
+> **Status:** Phase 4 (scheduler): holds expire on time and confirmed bookings get a
+> reminder 24 h ahead, via a Postgres-backed job queue that survives a worker being
+> `kill -9`'d mid-job. Observability comes next.
 
 ## The proof
 
@@ -37,7 +37,7 @@ Requirements: Go 1.26+, Docker, [golangci-lint](https://golangci-lint.run/) v2.
 make up        # Postgres 16, NATS JetStream, Jaeger, Prometheus, Grafana
 make migrate   # apply migrations
 make api       # run the API on :8080
-make worker    # in another terminal: outbox relay + notifier (logs a mock email per event)
+make worker    # in another terminal: outbox relay, notifier (logs a mock email per event), job scheduler
 make help      # all targets
 ```
 
@@ -122,16 +122,34 @@ and whitespace don't matter. A key whose owner crashed is taken over after a 2-m
   matches is the booking read, to return the precise error (`hold_expired`,
   `invalid_transition`, `not_found`).
 - **Events without dual writes:** each change and its event (`booking.held.v1`,
-  `.confirmed`, `.cancelled`, `.expired`) commit in one transaction via an outbox table.
+  `.confirmed`, `.cancelled`, `.expired`, `.reminder_due`) commit in one transaction via an outbox table.
   The worker's relay claims rows with `FOR UPDATE SKIP LOCKED`, publishes to JetStream
   with `Nats-Msg-Id` = outbox id (broker dedup) and is woken by `LISTEN/NOTIFY` (2–14 ms
   commit-to-publish locally). The notifier deduplicates through an inbox table, retries
   with backoff and dead-letters to a `DLQ` stream.
   [ADR-003](docs/adr/003-transactional-outbox.md) covers the failure cases and the tests
   that prove them.
-- **Holds expire on time:** the constraint can't reference `now()`, so a new hold first marks
-  lapsed overlapping holds `expired` in the same transaction, and slot listing ignores lapsed
-  holds. (The scheduler will expire the rest and emit events.)
+- **Holds expire on time:** the hold transaction also enqueues an `expire_hold` job at
+  `hold_expires_at`, which marks the hold `expired` and emits `booking.expired`. The
+  exclusion constraint can't reference `now()`, so a lapsed hold could otherwise keep
+  blocking its range: a new hold first expires lapsed overlapping holds in its own
+  transaction, and slot listing ignores them.
+- **Delayed jobs in Postgres:** a `jobs` table claimed with `FOR UPDATE SKIP LOCKED` under a
+  lease. Each worker runs a pool of goroutines with:
+  - a per-job timeout and panic recovery;
+  - retries with exponential backoff and jitter, then `dead`;
+  - a reaper that requeues jobs whose worker died;
+  - a graceful drain on shutdown.
+
+  Jobs are enqueued in the same transaction as their cause:
+  - `expire_hold` with the hold;
+  - `send_reminder`, 24 h before start, with the confirmation;
+  - hourly purges of old idempotency keys, outbox/inbox rows and finished jobs.
+
+  Handlers are idempotent conditional UPDATEs, because delivery is at-least-once. A test
+  SIGKILLs one of three worker processes mid-run, and every job still completes.
+  [ADR-004](docs/adr/004-postgres-job-queue.md) covers why Postgres rather than Redis or
+  NATS, with throughput numbers.
 - **Slots are computed, never stored:** availability windows minus active bookings, in the
   pure package `internal/availability`.
 - **DST-correct:** rules are wall-clock times in the provider's IANA zone. A 09:00–17:00 rule
@@ -149,6 +167,7 @@ make test       # unit tests, race detector
 make test-int   # + integration tests against real Postgres (testcontainers; needs Docker)
 make stress     # the 1000-goroutine proof, 20 runs, -race
 make bench-locking  # ADR-002 benchmarks
+make bench-jobs     # ADR-004 job queue throughput
 make gen        # regenerate sqlc + OpenAPI code after editing queries/ or api/openapi.yaml
 make vuln       # govulncheck
 ```
@@ -165,7 +184,7 @@ internal/idempotency/     Idempotency-Key middleware + Postgres store
 internal/events/          event envelope and payloads (shared by producer and consumers)
 internal/outbox/          writer (same-transaction enqueue) + relay to JetStream
 internal/notify/          notification consumer: inbox dedup, retry, DLQ
-internal/scheduler/       job queue, worker pool, reaper
+internal/scheduler/       delayed-job queue: claim, worker pool, retries, reaper, periodic jobs
 internal/platform/        config, logging, db (+ sqlc), httpx, natsx
 migrations/               goose SQL migrations (embedded)
 queries/                  sqlc query files
@@ -180,3 +199,4 @@ loadtest/                 k6 scripts
 - [ADR-001: Modular monolith with two binaries](docs/adr/001-modular-monolith-two-binaries.md)
 - [ADR-002: Preventing double booking](docs/adr/002-preventing-double-booking.md)
 - [ADR-003: Transactional outbox for domain events](docs/adr/003-transactional-outbox.md)
+- [ADR-004: Postgres-backed delayed-job queue](docs/adr/004-postgres-job-queue.md)
