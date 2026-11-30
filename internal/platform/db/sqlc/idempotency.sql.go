@@ -97,6 +97,28 @@ func (q *Queries) GetIdempotencyKey(ctx context.Context, key string) (GetIdempot
 	return i, err
 }
 
+const purgeIdempotencyKeys = `-- name: PurgeIdempotencyKeys :execrows
+DELETE FROM idempotency_keys
+WHERE key IN (
+  SELECT key FROM idempotency_keys
+  WHERE created_at < now() - make_interval(secs => $1::float8)
+  LIMIT $2
+)
+`
+
+type PurgeIdempotencyKeysParams struct {
+	OlderThanSeconds float64
+	BatchSize        int32
+}
+
+func (q *Queries) PurgeIdempotencyKeys(ctx context.Context, arg PurgeIdempotencyKeysParams) (int64, error) {
+	result, err := q.db.Exec(ctx, purgeIdempotencyKeys, arg.OlderThanSeconds, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const releaseIdempotencyKey = `-- name: ReleaseIdempotencyKey :exec
 DELETE FROM idempotency_keys WHERE key = $1 AND status = 'in_progress'
 `
