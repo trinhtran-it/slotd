@@ -223,10 +223,11 @@ func (c *Consumer) deadLetter(ctx context.Context, log *slog.Logger, msg jetstre
 }
 
 var subjects = map[string]string{
-	events.TypeBookingHeld:      "Your slot is on hold",
-	events.TypeBookingConfirmed: "Your booking is confirmed",
-	events.TypeBookingCancelled: "Your booking was cancelled",
-	events.TypeBookingExpired:   "Your hold expired",
+	events.TypeBookingHeld:        "Your slot is on hold",
+	events.TypeBookingConfirmed:   "Your booking is confirmed",
+	events.TypeBookingCancelled:   "Your booking was cancelled",
+	events.TypeBookingExpired:     "Your hold expired",
+	events.TypeBookingReminderDue: "Reminder: your booking is coming up",
 }
 
 // notificationFor maps a v1 booking event to a notification. ok is false for
@@ -242,8 +243,11 @@ func notificationFor(env events.Envelope) (Notification, bool, error) {
 	}
 	body := fmt.Sprintf("Booking %s from %s to %s is %s.", b.BookingID,
 		b.Start.Format(time.RFC3339), b.End.Format(time.RFC3339), b.Status)
-	if env.Type == events.TypeBookingHeld && b.HoldExpiresAt != nil {
+	switch {
+	case env.Type == events.TypeBookingHeld && b.HoldExpiresAt != nil:
 		body += fmt.Sprintf(" Confirm before %s to keep it.", b.HoldExpiresAt.Format(time.RFC3339))
+	case env.Type == events.TypeBookingReminderDue:
+		body = fmt.Sprintf("Booking %s starts at %s.", b.BookingID, b.Start.Format(time.RFC3339))
 	}
 	return Notification{EventID: env.ID, BookingID: b.BookingID, CustomerID: b.CustomerID, Subject: subject, Body: body}, true, nil
 }
