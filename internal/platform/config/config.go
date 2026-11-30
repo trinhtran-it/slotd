@@ -12,10 +12,12 @@ import (
 	"time"
 )
 
-// Config is the api binary's configuration.
+// Config is the configuration of both binaries (api and worker); each uses
+// the fields it needs.
 type Config struct {
-	HTTPAddr        string        // HTTP_ADDR, default ":8080"
+	HTTPAddr        string        // HTTP_ADDR, default ":8080" (api)
 	DatabaseURL     string        // DATABASE_URL, required
+	NATSURL         string        // NATS_URL, default "nats://localhost:4222" (worker)
 	LogLevel        slog.Level    // LOG_LEVEL: debug|info|warn|error, default info
 	ShutdownTimeout time.Duration // SHUTDOWN_TIMEOUT, default 15s
 	HoldTTL         time.Duration // HOLD_TTL, how long a held booking blocks a slot, default 10m
@@ -46,6 +48,7 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		HTTPAddr:        get("HTTP_ADDR", ":8080"),
 		DatabaseURL:     getenv("DATABASE_URL"),
+		NATSURL:         get("NATS_URL", "nats://localhost:4222"),
 		ShutdownTimeout: dur("SHUTDOWN_TIMEOUT", "15s", time.Second, 5*time.Minute),
 		HoldTTL:         dur("HOLD_TTL", "10m", time.Minute, 24*time.Hour),
 	}
@@ -59,6 +62,10 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, errors.New("DATABASE_URL: required"))
 	} else if u, err := url.Parse(cfg.DatabaseURL); err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		errs = append(errs, errors.New("DATABASE_URL: must be a postgres:// URL"))
+	}
+
+	if u, err := url.Parse(cfg.NATSURL); err != nil || (u.Scheme != "nats" && u.Scheme != "tls") {
+		errs = append(errs, errors.New("NATS_URL: must be a nats:// or tls:// URL"))
 	}
 
 	if err := cfg.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
