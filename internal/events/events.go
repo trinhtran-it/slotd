@@ -20,6 +20,9 @@ const (
 	TypeBookingConfirmed = "booking.confirmed"
 	TypeBookingCancelled = "booking.cancelled"
 	TypeBookingExpired   = "booking.expired"
+	// TypeBookingReminderDue: a confirmed booking starts within 24 hours.
+	// Emitted at most once per booking, by the send_reminder job.
+	TypeBookingReminderDue = "booking.reminder_due"
 )
 
 // BookingSubjects matches every booking event subject.
