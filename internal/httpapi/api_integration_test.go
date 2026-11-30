@@ -26,14 +26,14 @@ import (
 var testPool *pgxpool.Pool
 
 func TestMain(m *testing.M) {
-	pool, cleanup, err := dbtest.Start(context.Background())
+	tdb, err := dbtest.Start(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "integration setup:", err)
 		os.Exit(1)
 	}
-	testPool = pool
+	testPool = tdb.Pool
 	code := m.Run()
-	cleanup()
+	tdb.Close()
 	os.Exit(code)
 }
 
