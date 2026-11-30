@@ -93,13 +93,17 @@ func (q *Queries) ConfirmHold(ctx context.Context, id uuid.UUID) (ConfirmHoldRow
 	return i, err
 }
 
-const expireLapsedHolds = `-- name: ExpireLapsedHolds :execrows
+const expireLapsedHolds = `-- name: ExpireLapsedHolds :many
 UPDATE bookings
 SET status = 'expired', updated_at = now()
 WHERE provider_id = $1
   AND status = 'held'
   AND hold_expires_at <= now()
   AND during && tstzrange($2::timestamptz, $3::timestamptz, '[)')
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at
 `
 
 type ExpireLapsedHoldsParams struct {
@@ -108,16 +112,50 @@ type ExpireLapsedHoldsParams struct {
 	EndAt      time.Time
 }
 
+type ExpireLapsedHoldsRow struct {
+	ID            uuid.UUID
+	ProviderID    uuid.UUID
+	CustomerID    uuid.UUID
+	StartAt       time.Time
+	EndAt         time.Time
+	Status        string
+	HoldExpiresAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
 // The exclusion constraint cannot reference now(), so a lapsed hold keeps
 // blocking its range until something marks it expired. Holding a range first
 // expires lapsed holds overlapping it (same transaction); the scheduler
 // expires the rest.
-func (q *Queries) ExpireLapsedHolds(ctx context.Context, arg ExpireLapsedHoldsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, expireLapsedHolds, arg.ProviderID, arg.StartAt, arg.EndAt)
+func (q *Queries) ExpireLapsedHolds(ctx context.Context, arg ExpireLapsedHoldsParams) ([]ExpireLapsedHoldsRow, error) {
+	rows, err := q.db.Query(ctx, expireLapsedHolds, arg.ProviderID, arg.StartAt, arg.EndAt)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	items := []ExpireLapsedHoldsRow{}
+	for rows.Next() {
+		var i ExpireLapsedHoldsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderID,
+			&i.CustomerID,
+			&i.StartAt,
+			&i.EndAt,
+			&i.Status,
+			&i.HoldExpiresAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getBooking = `-- name: GetBooking :one

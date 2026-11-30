@@ -22,13 +22,17 @@ RETURNING id, provider_id, customer_id,
 -- blocking its range until something marks it expired. Holding a range first
 -- expires lapsed holds overlapping it (same transaction); the scheduler
 -- expires the rest.
--- name: ExpireLapsedHolds :execrows
+-- name: ExpireLapsedHolds :many
 UPDATE bookings
 SET status = 'expired', updated_at = now()
 WHERE provider_id = @provider_id
   AND status = 'held'
   AND hold_expires_at <= now()
-  AND during && tstzrange(@start_at::timestamptz, @end_at::timestamptz, '[)');
+  AND during && tstzrange(@start_at::timestamptz, @end_at::timestamptz, '[)')
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at;
 
 -- Conditional update: the WHERE clause is the state machine guard, so there is
 -- no read-then-write race. Zero rows means the transition is not allowed.
