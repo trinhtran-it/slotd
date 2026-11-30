@@ -24,3 +24,22 @@ SELECT count(*) FROM outbox WHERE published_at IS NULL;
 INSERT INTO inbox (consumer, message_id)
 VALUES (@consumer, @message_id)
 ON CONFLICT DO NOTHING;
+
+-- Housekeeping, in batches so no single statement holds locks for long.
+-- Oldest ids first via the primary key: old published rows are at the front.
+-- name: PurgePublishedOutbox :execrows
+DELETE FROM outbox
+WHERE id IN (
+  SELECT id FROM outbox
+  WHERE published_at < now() - make_interval(secs => @older_than_seconds::float8)
+  ORDER BY id
+  LIMIT @batch_size
+);
+
+-- name: PurgeInbox :execrows
+DELETE FROM inbox
+WHERE (consumer, message_id) IN (
+  SELECT consumer, message_id FROM inbox
+  WHERE processed_at < now() - make_interval(secs => @older_than_seconds::float8)
+  LIMIT @batch_size
+);
