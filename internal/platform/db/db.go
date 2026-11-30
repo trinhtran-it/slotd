@@ -71,3 +71,26 @@ func Migrate(ctx context.Context, url string) error {
 
 // redact drops the underlying message of URL parse errors, which echo the URL.
 func redact(error) error { return fmt.Errorf("invalid connection string") }
+
+// PurgeBatchSize is how many rows DeleteInBatches removes per statement.
+const PurgeBatchSize = 5000
+
+// DeleteInBatches calls del until it deletes fewer than PurgeBatchSize rows,
+// so a large cleanup runs as many short statements (each its own transaction)
+// instead of one long one that holds locks and bloats the WAL in one go.
+func DeleteInBatches(ctx context.Context, del func(ctx context.Context, batch int32) (int64, error)) (int64, error) {
+	var total int64
+	for {
+		n, err := del(ctx, PurgeBatchSize)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n < PurgeBatchSize {
+			return total, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+	}
+}

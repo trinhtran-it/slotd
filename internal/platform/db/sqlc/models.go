@@ -19,14 +19,15 @@ type AvailabilityRule struct {
 }
 
 type Booking struct {
-	ID            uuid.UUID
-	ProviderID    uuid.UUID
-	CustomerID    uuid.UUID
-	During        pgtype.Range[pgtype.Timestamptz]
-	Status        string
-	HoldExpiresAt *time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID             uuid.UUID
+	ProviderID     uuid.UUID
+	CustomerID     uuid.UUID
+	During         pgtype.Range[pgtype.Timestamptz]
+	Status         string
+	HoldExpiresAt  *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	ReminderSentAt *time.Time
 }
 
 type IdempotencyKey struct {
@@ -45,6 +46,22 @@ type Inbox struct {
 	Consumer    string
 	MessageID   string
 	ProcessedAt time.Time
+}
+
+type Job struct {
+	ID          int64
+	Kind        string
+	Payload     []byte
+	RunAt       time.Time
+	Status      string
+	Attempts    int32
+	MaxAttempts int32
+	LockedBy    *string
+	LockedUntil *time.Time
+	LastError   *string
+	DedupKey    *string
+	CreatedAt   time.Time
+	FinishedAt  *time.Time
 }
 
 type Outbox struct {

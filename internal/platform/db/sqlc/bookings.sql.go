@@ -93,6 +93,48 @@ func (q *Queries) ConfirmHold(ctx context.Context, id uuid.UUID) (ConfirmHoldRow
 	return i, err
 }
 
+const expireHold = `-- name: ExpireHold :one
+UPDATE bookings
+SET status = 'expired', updated_at = now()
+WHERE id = $1 AND status = 'held' AND hold_expires_at <= now()
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at
+`
+
+type ExpireHoldRow struct {
+	ID            uuid.UUID
+	ProviderID    uuid.UUID
+	CustomerID    uuid.UUID
+	StartAt       time.Time
+	EndAt         time.Time
+	Status        string
+	HoldExpiresAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// Run by the expire_hold job at hold_expires_at. Zero rows means there is
+// nothing to do (confirmed, cancelled, or already expired lazily), which makes
+// the job idempotent.
+func (q *Queries) ExpireHold(ctx context.Context, id uuid.UUID) (ExpireHoldRow, error) {
+	row := q.db.QueryRow(ctx, expireHold, id)
+	var i ExpireHoldRow
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.CustomerID,
+		&i.StartAt,
+		&i.EndAt,
+		&i.Status,
+		&i.HoldExpiresAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const expireLapsedHolds = `-- name: ExpireLapsedHolds :many
 UPDATE bookings
 SET status = 'expired', updated_at = now()
@@ -304,4 +346,51 @@ func (q *Queries) ListBusyIntervals(ctx context.Context, arg ListBusyIntervalsPa
 		return nil, err
 	}
 	return items, nil
+}
+
+const markReminderSent = `-- name: MarkReminderSent :one
+UPDATE bookings
+SET reminder_sent_at = now()
+WHERE id = $1
+  AND status = 'confirmed'
+  AND reminder_sent_at IS NULL
+  AND lower(during) > now()
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at,
+  reminder_sent_at::timestamptz AS reminder_sent_at
+`
+
+type MarkReminderSentRow struct {
+	ID             uuid.UUID
+	ProviderID     uuid.UUID
+	CustomerID     uuid.UUID
+	StartAt        time.Time
+	EndAt          time.Time
+	Status         string
+	HoldExpiresAt  *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	ReminderSentAt time.Time
+}
+
+// Run by the send_reminder job. Only a confirmed booking that has not started
+// and has not been reminded yet matches, so a repeated run is a no-op.
+func (q *Queries) MarkReminderSent(ctx context.Context, id uuid.UUID) (MarkReminderSentRow, error) {
+	row := q.db.QueryRow(ctx, markReminderSent, id)
+	var i MarkReminderSentRow
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.CustomerID,
+		&i.StartAt,
+		&i.EndAt,
+		&i.Status,
+		&i.HoldExpiresAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ReminderSentAt,
+	)
+	return i, err
 }

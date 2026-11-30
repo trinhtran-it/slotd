@@ -29,3 +29,11 @@ WHERE key = @key AND status = 'in_progress';
 
 -- name: ReleaseIdempotencyKey :exec
 DELETE FROM idempotency_keys WHERE key = @key AND status = 'in_progress';
+
+-- name: PurgeIdempotencyKeys :execrows
+DELETE FROM idempotency_keys
+WHERE key IN (
+  SELECT key FROM idempotency_keys
+  WHERE created_at < now() - make_interval(secs => @older_than_seconds::float8)
+  LIMIT @batch_size
+);
