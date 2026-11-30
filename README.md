@@ -5,8 +5,9 @@
 A booking engine in Go that guarantees no double bookings under concurrency, with a
 transactional outbox, a Postgres-backed delayed-job scheduler and end-to-end observability.
 
-> **Status:** Phase 2 (concurrency correctness): holds, confirm/cancel and idempotency
-> keys work end to end and are proven under concurrency. Events (outbox) come next.
+> **Status:** Phase 3 (events): every booking change publishes an event through a
+> transactional outbox to NATS JetStream; a notifier applies each event's effect once.
+> The delayed-job scheduler comes next.
 
 ## The proof
 
@@ -36,6 +37,7 @@ Requirements: Go 1.26+, Docker, [golangci-lint](https://golangci-lint.run/) v2.
 make up        # Postgres 16, NATS JetStream, Jaeger, Prometheus, Grafana
 make migrate   # apply migrations
 make api       # run the API on :8080
+make worker    # in another terminal: outbox relay + notifier (logs a mock email per event)
 make help      # all targets
 ```
 
@@ -119,6 +121,14 @@ and whitespace don't matter. A key whose owner crashed is taken over after a 2-m
   `UPDATE … WHERE status = 'held' AND hold_expires_at > now() RETURNING …`. Only when no row
   matches is the booking read, to return the precise error (`hold_expired`,
   `invalid_transition`, `not_found`).
+- **Events without dual writes:** each change and its event (`booking.held.v1`,
+  `.confirmed`, `.cancelled`, `.expired`) commit in one transaction via an outbox table.
+  The worker's relay claims rows with `FOR UPDATE SKIP LOCKED`, publishes to JetStream
+  with `Nats-Msg-Id` = outbox id (broker dedup) and is woken by `LISTEN/NOTIFY` (2–14 ms
+  commit-to-publish locally). The notifier deduplicates through an inbox table, retries
+  with backoff and dead-letters to a `DLQ` stream.
+  [ADR-003](docs/adr/003-transactional-outbox.md) covers the failure cases and the tests
+  that prove them.
 - **Holds expire on time:** the constraint can't reference `now()`, so a new hold first marks
   lapsed overlapping holds `expired` in the same transaction, and slot listing ignores lapsed
   holds. (The scheduler will expire the rest and emit events.)
@@ -152,9 +162,11 @@ internal/availability/    pure slot computation (no DB)
 internal/booking/         domain, service, Postgres store
 internal/httpapi/         HTTP handlers, error mapping (generated server in api.gen.go)
 internal/idempotency/     Idempotency-Key middleware + Postgres store
-internal/outbox/          writer + relay
+internal/events/          event envelope and payloads (shared by producer and consumers)
+internal/outbox/          writer (same-transaction enqueue) + relay to JetStream
+internal/notify/          notification consumer: inbox dedup, retry, DLQ
 internal/scheduler/       job queue, worker pool, reaper
-internal/platform/        config, logging, db (+ sqlc), httpx
+internal/platform/        config, logging, db (+ sqlc), httpx, natsx
 migrations/               goose SQL migrations (embedded)
 queries/                  sqlc query files
 api/openapi.yaml          API contract
@@ -167,3 +179,4 @@ loadtest/                 k6 scripts
 
 - [ADR-001: Modular monolith with two binaries](docs/adr/001-modular-monolith-two-binaries.md)
 - [ADR-002: Preventing double booking](docs/adr/002-preventing-double-booking.md)
+- [ADR-003: Transactional outbox for domain events](docs/adr/003-transactional-outbox.md)
