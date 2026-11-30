@@ -23,6 +23,7 @@ func TestLoad_Defaults(t *testing.T) {
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 15 * time.Second,
 		HoldTTL:         10 * time.Minute,
+		JobConcurrency:  4,
 	}
 	if cfg != want {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
@@ -36,12 +37,13 @@ func TestLoad_Overrides(t *testing.T) {
 		"LOG_LEVEL":        "debug",
 		"SHUTDOWN_TIMEOUT": "30s",
 		"HOLD_TTL":         "5m",
+		"JOB_CONCURRENCY":  "16",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
 	if cfg.HTTPAddr != "127.0.0.1:9000" || cfg.LogLevel != slog.LevelDebug ||
-		cfg.ShutdownTimeout != 30*time.Second || cfg.HoldTTL != 5*time.Minute {
+		cfg.ShutdownTimeout != 30*time.Second || cfg.HoldTTL != 5*time.Minute || cfg.JobConcurrency != 16 {
 		t.Fatalf("Load() = %+v", cfg)
 	}
 }
@@ -71,8 +73,9 @@ func TestLoad_Invalid(t *testing.T) {
 				"SHUTDOWN_TIMEOUT": "soon",
 				"HOLD_TTL":         "1s",
 				"NATS_URL":         "http://nats",
+				"JOB_CONCURRENCY":  "0",
 			},
-			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL", "NATS_URL"},
+			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL", "NATS_URL", "JOB_CONCURRENCY"},
 		},
 	}
 	for _, tt := range tests {
