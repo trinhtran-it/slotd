@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/db/sqlc"
 )
 
@@ -93,4 +94,18 @@ func (s *PostgresStore) Release(ctx context.Context, key string) error {
 		return fmt.Errorf("release idempotency key: %w", err)
 	}
 	return nil
+}
+
+// Retention is how long a key is kept. Clients may safely retry a request
+// with the same key for at least this long.
+const Retention = 24 * time.Hour
+
+// Purge deletes keys older than Retention and returns how many it deleted.
+// An in_progress key that old was abandoned long ago (its lease is minutes).
+func (s *PostgresStore) Purge(ctx context.Context) (int64, error) {
+	return db.DeleteInBatches(ctx, func(ctx context.Context, batch int32) (int64, error) {
+		return s.q.PurgeIdempotencyKeys(ctx, sqlc.PurgeIdempotencyKeysParams{
+			OlderThanSeconds: Retention.Seconds(), BatchSize: batch,
+		})
+	})
 }

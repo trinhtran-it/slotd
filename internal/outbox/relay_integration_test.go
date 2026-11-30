@@ -326,3 +326,46 @@ func TestRelay_Run_WakesOnNotify(t *testing.T) {
 		t.Fatal("Run did not stop after cancel")
 	}
 }
+
+func TestPurge_DeletesOnlyOldPublishedAndOldInbox(t *testing.T) {
+	reset(t) // marks every existing row published now: recent, so kept
+	enqueue(t, 3)
+	ctx := t.Context()
+	_, err := testPool.Exec(ctx, `
+		WITH ids AS (SELECT id FROM outbox ORDER BY id DESC LIMIT 3)
+		UPDATE outbox SET published_at = CASE
+		    WHEN id = (SELECT max(id) FROM ids) THEN NULL                  -- unpublished: never purged
+		    WHEN id = (SELECT min(id) FROM ids) THEN now() - interval '8 days'
+		    ELSE now() - interval '1 day' END
+		WHERE id IN (SELECT id FROM ids);
+		INSERT INTO inbox (consumer, message_id, processed_at) VALUES
+		  ('purge-test', 'old', now() - interval '15 days'),
+		  ('purge-test', 'recent', now() - interval '1 day');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := countRows(t, `SELECT count(*) FROM outbox`)
+
+	outboxN, inboxN, err := Purge(ctx, sqlc.New(testPool))
+	if err != nil || outboxN != 1 || inboxN != 1 {
+		t.Fatalf("Purge = %d, %d, %v; want 1 and 1", outboxN, inboxN, err)
+	}
+	if after := countRows(t, `SELECT count(*) FROM outbox`); after != before-1 {
+		t.Fatalf("outbox rows %d → %d, want one fewer", before, after)
+	}
+	if unpublished(t) != 1 {
+		t.Fatal("the unpublished row must survive")
+	}
+	if got := countRows(t, `SELECT count(*) FROM inbox WHERE consumer = 'purge-test'`); got != 1 {
+		t.Fatalf("%d inbox rows left, want the recent one", got)
+	}
+}
+
+func countRows(t *testing.T, query string) int64 {
+	t.Helper()
+	var n int64
+	if err := testPool.QueryRow(t.Context(), query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
