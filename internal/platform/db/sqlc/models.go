@@ -41,6 +41,22 @@ type IdempotencyKey struct {
 	CompletedAt     *time.Time
 }
 
+type Inbox struct {
+	Consumer    string
+	MessageID   string
+	ProcessedAt time.Time
+}
+
+type Outbox struct {
+	ID          int64
+	Topic       string
+	AggregateID uuid.UUID
+	Payload     []byte
+	Headers     []byte
+	CreatedAt   time.Time
+	PublishedAt *time.Time
+}
+
 type Provider struct {
 	ID        uuid.UUID
 	Name      string
