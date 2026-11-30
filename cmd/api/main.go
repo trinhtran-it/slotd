@@ -15,6 +15,7 @@ import (
 
 	"github.com/trinhtran-it/slotd/internal/booking"
 	"github.com/trinhtran-it/slotd/internal/httpapi"
+	"github.com/trinhtran-it/slotd/internal/idempotency"
 	"github.com/trinhtran-it/slotd/internal/platform/config"
 	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/httpx"
@@ -51,7 +52,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	svc := booking.NewService(booking.NewPostgresStore(pool), cfg.HoldTTL)
 
 	srv := &http.Server{
-		Handler:           httpapi.NewHandler(svc, pool, logger),
+		Handler:           httpapi.NewHandler(svc, pool, idempotency.NewPostgresStore(pool), logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
