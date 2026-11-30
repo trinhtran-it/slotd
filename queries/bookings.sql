@@ -74,3 +74,30 @@ WHERE provider_id = @provider_id
   AND (status = 'confirmed' OR hold_expires_at > now())
   AND during && tstzrange(@from_at::timestamptz, @to_at::timestamptz, '[)')
 ORDER BY lower(during);
+
+-- Run by the expire_hold job at hold_expires_at. Zero rows means there is
+-- nothing to do (confirmed, cancelled, or already expired lazily), which makes
+-- the job idempotent.
+-- name: ExpireHold :one
+UPDATE bookings
+SET status = 'expired', updated_at = now()
+WHERE id = @id AND status = 'held' AND hold_expires_at <= now()
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at;
+
+-- Run by the send_reminder job. Only a confirmed booking that has not started
+-- and has not been reminded yet matches, so a repeated run is a no-op.
+-- name: MarkReminderSent :one
+UPDATE bookings
+SET reminder_sent_at = now()
+WHERE id = @id
+  AND status = 'confirmed'
+  AND reminder_sent_at IS NULL
+  AND lower(during) > now()
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at,
+  reminder_sent_at::timestamptz AS reminder_sent_at;

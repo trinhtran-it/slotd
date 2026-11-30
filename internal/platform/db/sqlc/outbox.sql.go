@@ -118,3 +118,50 @@ func (q *Queries) MarkOutboxPublished(ctx context.Context, ids []int64) error {
 	_, err := q.db.Exec(ctx, markOutboxPublished, ids)
 	return err
 }
+
+const purgeInbox = `-- name: PurgeInbox :execrows
+DELETE FROM inbox
+WHERE (consumer, message_id) IN (
+  SELECT consumer, message_id FROM inbox
+  WHERE processed_at < now() - make_interval(secs => $1::float8)
+  LIMIT $2
+)
+`
+
+type PurgeInboxParams struct {
+	OlderThanSeconds float64
+	BatchSize        int32
+}
+
+func (q *Queries) PurgeInbox(ctx context.Context, arg PurgeInboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, purgeInbox, arg.OlderThanSeconds, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const purgePublishedOutbox = `-- name: PurgePublishedOutbox :execrows
+DELETE FROM outbox
+WHERE id IN (
+  SELECT id FROM outbox
+  WHERE published_at < now() - make_interval(secs => $1::float8)
+  ORDER BY id
+  LIMIT $2
+)
+`
+
+type PurgePublishedOutboxParams struct {
+	OlderThanSeconds float64
+	BatchSize        int32
+}
+
+// Housekeeping, in batches so no single statement holds locks for long.
+// Oldest ids first via the primary key: old published rows are at the front.
+func (q *Queries) PurgePublishedOutbox(ctx context.Context, arg PurgePublishedOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, purgePublishedOutbox, arg.OlderThanSeconds, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
