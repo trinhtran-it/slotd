@@ -17,6 +17,7 @@ import (
 
 	"github.com/trinhtran-it/slotd/internal/availability"
 	"github.com/trinhtran-it/slotd/internal/booking"
+	"github.com/trinhtran-it/slotd/internal/idempotency"
 	"github.com/trinhtran-it/slotd/internal/platform/httpx"
 )
 
@@ -52,14 +53,40 @@ func (f *fakeService) GetBooking(_ context.Context, id uuid.UUID) (booking.Booki
 	return booking.Booking{ID: id, Status: booking.StatusHeld}, f.err
 }
 
+func (f *fakeService) Confirm(_ context.Context, id uuid.UUID) (booking.Booking, error) {
+	return booking.Booking{ID: id, Status: booking.StatusConfirmed}, f.err
+}
+
+func (f *fakeService) Cancel(_ context.Context, id uuid.UUID) (booking.Booking, error) {
+	return booking.Booking{ID: id, Status: booking.StatusCancelled}, f.err
+}
+
+// nopIdem acquires every key and stores nothing: handler tests exercise the
+// handlers; idempotency semantics are tested in package idempotency and in the
+// integration tests.
+type nopIdem struct{}
+
+func (nopIdem) Acquire(context.Context, string, []byte, time.Duration) (bool, error) {
+	return true, nil
+}
+func (nopIdem) Get(context.Context, string) (idempotency.Record, error) {
+	return idempotency.Record{}, idempotency.ErrNotFound
+}
+func (nopIdem) Complete(context.Context, string, idempotency.Response) error { return nil }
+func (nopIdem) Release(context.Context, string) error                        { return nil }
+
 type pinger struct{ err error }
 
 func (p pinger) Ping(context.Context) error { return p.err }
 
-func do(t *testing.T, h http.Handler, method, target, body string) *httptest.ResponseRecorder {
+// do sends a request; POSTs get a fresh Idempotency-Key unless noKey is set.
+func do(t *testing.T, h http.Handler, method, target, body string, noKey ...bool) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	if method == http.MethodPost && len(noKey) == 0 {
+		req.Header.Set(idempotency.HeaderKey, uuid.NewString())
+	}
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
@@ -78,7 +105,7 @@ func problem(t *testing.T, rr *httptest.ResponseRecorder) httpx.Problem {
 }
 
 func newTestHandler(svc Service, db Pinger) http.Handler {
-	return NewHandler(svc, db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return NewHandler(svc, db, nopIdem{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
 func TestClassify(t *testing.T) {
@@ -94,7 +121,6 @@ func TestClassify(t *testing.T) {
 		{booking.ErrSlotTaken, 409, "slot_taken"},
 		{booking.ErrHoldExpired, 409, "hold_expired"},
 		{booking.ErrInvalidTransition, 409, "invalid_transition"},
-		{errNotImplemented, 501, "not_implemented"},
 		{errors.New("connection reset"), 500, "internal"},
 	}
 	for _, tt := range tests {
@@ -129,8 +155,8 @@ func TestHandlers_ErrorResponses(t *testing.T) {
 		{name: "slot taken", svcErr: booking.ErrSlotTaken, method: "POST", target: "/v1/bookings", body: `{"provider_id":"` + pid.String() + `","customer_id":"` + pid.String() + `","start":"2030-01-01T09:00:00Z","duration":30}`, wantStatus: 409, wantCode: "slot_taken"},
 		{name: "not found", svcErr: fmt.Errorf("booking x: %w", booking.ErrNotFound), method: "GET", target: "/v1/bookings/" + pid.String(), wantStatus: 404, wantCode: "not_found"},
 		{name: "internal error hides detail", svcErr: errors.New("pq: password=hunter2"), method: "GET", target: "/v1/bookings/" + pid.String(), wantStatus: 500, wantCode: "internal", wantDetail: ""},
-		{name: "confirm not implemented", method: "POST", target: "/v1/bookings/" + pid.String() + "/confirm", wantStatus: 501, wantCode: "not_implemented"},
-		{name: "cancel not implemented", method: "POST", target: "/v1/bookings/" + pid.String() + "/cancel", wantStatus: 501, wantCode: "not_implemented"},
+		{name: "confirm lapsed hold", svcErr: booking.ErrHoldExpired, method: "POST", target: "/v1/bookings/" + pid.String() + "/confirm", wantStatus: 409, wantCode: "hold_expired"},
+		{name: "cancel twice", svcErr: booking.ErrInvalidTransition, method: "POST", target: "/v1/bookings/" + pid.String() + "/cancel", wantStatus: 409, wantCode: "invalid_transition"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -230,6 +256,44 @@ func TestHealthEndpoints(t *testing.T) {
 			}
 			if rr.Header().Get(httpx.RequestIDHeader) == "" {
 				t.Fatal("missing X-Request-ID")
+			}
+		})
+	}
+}
+
+func TestHandlers_IdempotencyKeyRequirement(t *testing.T) {
+	pid := uuid.NewString()
+	hold := `{"provider_id":"` + pid + `","customer_id":"` + pid + `","start":"2030-01-07T09:00:00Z","duration":30}`
+	tests := []struct {
+		name, target, body string
+		wantStatus         int
+	}{
+		{name: "hold requires key", target: "/v1/bookings", body: hold, wantStatus: 400},
+		{name: "confirm requires key", target: "/v1/bookings/" + pid + "/confirm", wantStatus: 400},
+		{name: "cancel key optional", target: "/v1/bookings/" + pid + "/cancel", wantStatus: 200},
+		{name: "create provider key optional", target: "/v1/providers", body: `{"name":"a","timezone":"UTC"}`, wantStatus: 201},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rr := do(t, newTestHandler(&fakeService{}, pinger{}), http.MethodPost, tt.target, tt.body, true)
+			if rr.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body %s", rr.Code, tt.wantStatus, rr.Body)
+			}
+			if tt.wantStatus == 400 && !strings.Contains(rr.Body.String(), "Idempotency-Key") {
+				t.Fatalf("400 should name the missing header: %s", rr.Body)
+			}
+		})
+	}
+}
+
+func TestHandlers_ConfirmAndCancel(t *testing.T) {
+	id := uuid.NewString()
+	for path, want := range map[string]string{"confirm": "confirmed", "cancel": "cancelled"} {
+		t.Run(path, func(t *testing.T) {
+			rr := do(t, newTestHandler(&fakeService{}, pinger{}), http.MethodPost, "/v1/bookings/"+id+"/"+path, "")
+			var b Booking
+			if rr.Code != 200 || json.Unmarshal(rr.Body.Bytes(), &b) != nil || string(b.Status) != want {
+				t.Fatalf("got %d %s, want 200 status %s", rr.Code, rr.Body, want)
 			}
 		})
 	}
