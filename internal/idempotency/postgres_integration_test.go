@@ -120,3 +120,29 @@ func TestPostgresStore_ConcurrentAcquire_ExactlyOneOwner(t *testing.T) {
 		t.Fatalf("owners = %d, want exactly 1", owners.Load())
 	}
 }
+
+func TestPostgresStore_Purge(t *testing.T) {
+	// Not parallel: Purge deletes every expired key in the table.
+	s := NewPostgresStore(testPool)
+	ctx := t.Context()
+	old, fresh := uuid.NewString(), uuid.NewString()
+	for _, k := range []string{old, fresh} {
+		if ok, err := s.Acquire(ctx, k, []byte("h"), DefaultLease); !ok || err != nil {
+			t.Fatalf("Acquire = %v, %v", ok, err)
+		}
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = $1`, old); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := s.Purge(ctx)
+	if err != nil || n < 1 {
+		t.Fatalf("Purge = %d, %v", n, err)
+	}
+	if _, err := s.Get(ctx, old); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("key older than 24h: Get = %v, want ErrNotFound", err)
+	}
+	if _, err := s.Get(ctx, fresh); err != nil {
+		t.Fatalf("fresh key: Get = %v, want kept", err)
+	}
+}
