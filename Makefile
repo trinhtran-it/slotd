@@ -46,7 +46,7 @@ api: ## Run the API locally (needs `make up migrate`)
 	go run ./cmd/api
 
 .PHONY: worker
-worker: ## Run the worker locally: outbox relay + notifier (needs `make up migrate`)
+worker: ## Run the worker locally: outbox relay, notifier, job scheduler (needs `make up migrate`)
 	go run ./cmd/worker
 
 .PHONY: gen
@@ -77,6 +77,10 @@ stress: ## Concurrency proof: 1000 concurrent holds on one slot, 20 runs, race d
 bench-locking: ## ADR-002: benchmark double-booking strategies against real Postgres
 	go test -tags=integration -run '^$$' -bench BenchmarkLocking -benchtime 2s -count 6 ./internal/booking/ | tee bench-locking.out
 	$(BENCHSTAT) bench-locking.out
+
+.PHONY: bench-jobs
+bench-jobs: ## ADR-004: job queue throughput (no-op jobs) against real Postgres
+	go test -tags=integration -run '^$$' -bench BenchmarkScheduler_Throughput -benchtime 5000x -count 3 ./internal/scheduler/
 
 .PHONY: vuln
 vuln: ## Scan dependencies and stdlib for known vulnerabilities

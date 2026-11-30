@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -21,6 +22,7 @@ type Config struct {
 	LogLevel        slog.Level    // LOG_LEVEL: debug|info|warn|error, default info
 	ShutdownTimeout time.Duration // SHUTDOWN_TIMEOUT, default 15s
 	HoldTTL         time.Duration // HOLD_TTL, how long a held booking blocks a slot, default 10m
+	JobConcurrency  int           // JOB_CONCURRENCY, jobs a worker runs at once, default 4 (worker)
 }
 
 // Load reads configuration through getenv (os.Getenv in production) and
@@ -51,6 +53,13 @@ func Load(getenv func(string) string) (Config, error) {
 		NATSURL:         get("NATS_URL", "nats://localhost:4222"),
 		ShutdownTimeout: dur("SHUTDOWN_TIMEOUT", "15s", time.Second, 5*time.Minute),
 		HoldTTL:         dur("HOLD_TTL", "10m", time.Minute, 24*time.Hour),
+	}
+
+	rawConc := get("JOB_CONCURRENCY", "4")
+	if n, err := strconv.Atoi(rawConc); err != nil || n < 1 || n > 256 {
+		errs = append(errs, fmt.Errorf("JOB_CONCURRENCY: %q must be an integer between 1 and 256", rawConc))
+	} else {
+		cfg.JobConcurrency = n
 	}
 
 	if _, _, err := net.SplitHostPort(cfg.HTTPAddr); err != nil {
