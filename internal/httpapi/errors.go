@@ -23,7 +23,6 @@ var errorMapping = []struct {
 	{booking.ErrSlotTaken, http.StatusConflict, "slot_taken"},
 	{booking.ErrHoldExpired, http.StatusConflict, "hold_expired"},
 	{booking.ErrInvalidTransition, http.StatusConflict, "invalid_transition"},
-	{errNotImplemented, http.StatusNotImplemented, "not_implemented"},
 }
 
 // classify returns the HTTP status and problem code for err; unknown errors are 500.

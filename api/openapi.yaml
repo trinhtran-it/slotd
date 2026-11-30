@@ -9,6 +9,14 @@ info:
 
     All timestamps are RFC 3339. Responses use UTC. Errors are RFC 9457
     `application/problem+json`; branch on the `code` member.
+
+    **Idempotency.** Mutating POST endpoints accept an `Idempotency-Key` header
+    (required where marked). A retry with the same key and the same request
+    replays the stored response with `Idempotent-Replayed: true`; the same key
+    with a different request returns 422 `idempotency_key_reused`; a retry
+    while the first request is still running returns 409
+    `idempotency_in_progress`. 5xx responses are not stored, so they can be
+    retried with the same key. Keys are kept for at least 24 hours.
 servers:
   - url: http://localhost:8080
 
@@ -22,6 +30,8 @@ paths:
       tags: [providers]
       operationId: createProvider
       summary: Create a provider
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyOptional"
       requestBody:
         required: true
         content:
@@ -30,10 +40,13 @@ paths:
       responses:
         "201":
           description: Created
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Provider" }
         "400": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
 
   /v1/providers/{id}/availability:
@@ -100,8 +113,11 @@ paths:
       summary: Hold a time range
       description: |
         Creates a booking in status `held`. The range must be in the future and
-        inside the provider's availability. Returns 409 if another active booking
-        overlaps it.
+        inside the provider's availability. Returns 409 `slot_taken` if another
+        active booking overlaps it. The hold blocks the range until it is
+        confirmed, cancelled or its `hold_expires_at` passes.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -110,6 +126,9 @@ paths:
       responses:
         "201":
           description: Held
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Booking" }
@@ -138,36 +157,49 @@ paths:
       tags: [bookings]
       operationId: confirmBooking
       summary: Confirm a held booking
-      description: Not implemented yet (returns 501).
+      description: |
+        Confirms a hold that has not expired. 409 `hold_expired` if it lapsed;
+        409 `invalid_transition` if the booking is not held.
       parameters:
         - $ref: "#/components/parameters/ID"
+        - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "200":
           description: Confirmed
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Booking" }
+        "400": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
-        "501": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
 
   /v1/bookings/{id}/cancel:
     post:
       tags: [bookings]
       operationId: cancelBooking
       summary: Cancel a booking
-      description: Not implemented yet (returns 501).
+      description: |
+        Cancels a confirmed booking or an unexpired hold, freeing its range.
+        409 `hold_expired` if the hold lapsed; 409 `invalid_transition` if the
+        booking is already cancelled or expired.
       parameters:
         - $ref: "#/components/parameters/ID"
+        - $ref: "#/components/parameters/IdempotencyKeyOptional"
       responses:
         "200":
           description: Cancelled
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Booking" }
+        "400": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
-        "501": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
 
 components:
   parameters:
@@ -176,6 +208,26 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated unique key (e.g. a UUID) for safe retries.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated unique key (e.g. a UUID) for safe retries.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  headers:
+    IdempotentReplayed:
+      description: Present and "true" when the response is a stored replay.
+      schema: { type: string, enum: ["true"] }
+    Location:
+      description: URL of the created resource.
+      schema: { type: string }
 
   responses:
     Problem:
@@ -292,7 +344,8 @@ components:
             - outside_availability
             - hold_expired
             - invalid_transition
-            - not_implemented
+            - idempotency_in_progress
+            - idempotency_key_reused
             - unavailable
             - internal
         request_id: { type: string }

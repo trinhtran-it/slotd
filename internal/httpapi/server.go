@@ -17,6 +17,7 @@ import (
 
 	"github.com/trinhtran-it/slotd/internal/availability"
 	"github.com/trinhtran-it/slotd/internal/booking"
+	"github.com/trinhtran-it/slotd/internal/idempotency"
 	"github.com/trinhtran-it/slotd/internal/platform/httpx"
 )
 
@@ -27,6 +28,8 @@ type Service interface {
 	ListSlots(ctx context.Context, providerID uuid.UUID, from, to time.Time, d time.Duration) (booking.SlotList, error)
 	Hold(ctx context.Context, req booking.HoldRequest) (booking.Booking, error)
 	GetBooking(ctx context.Context, id uuid.UUID) (booking.Booking, error)
+	Confirm(ctx context.Context, id uuid.UUID) (booking.Booking, error)
+	Cancel(ctx context.Context, id uuid.UUID) (booking.Booking, error)
 }
 
 // Pinger checks a dependency for readiness (*pgxpool.Pool implements it).
@@ -44,9 +47,9 @@ type Server struct {
 
 var _ ServerInterface = (*Server)(nil)
 
-// NewHandler returns the complete HTTP handler: API routes, /healthz, /readyz
-// and middleware.
-func NewHandler(svc Service, db Pinger, logger *slog.Logger) http.Handler {
+// NewHandler returns the complete HTTP handler: API routes (with idempotency
+// keys stored in idem), /healthz, /readyz and middleware.
+func NewHandler(svc Service, db Pinger, idem idempotency.Store, logger *slog.Logger) http.Handler {
 	s := &Server{svc: svc, logger: logger}
 	mux := http.NewServeMux()
 
@@ -68,7 +71,8 @@ func NewHandler(svc Service, db Pinger, logger *slog.Logger) http.Handler {
 	})
 
 	HandlerWithOptions(s, StdHTTPServerOptions{
-		BaseRouter: mux,
+		BaseRouter:  mux,
+		Middlewares: []MiddlewareFunc{idempotency.Middleware(idem, idempotency.DefaultLease, logger)},
 		ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
 			httpx.WriteProblem(w, r, http.StatusBadRequest, "bad_request", err.Error())
 		},
@@ -78,7 +82,8 @@ func NewHandler(svc Service, db Pinger, logger *slog.Logger) http.Handler {
 }
 
 // CreateProvider handles POST /v1/providers.
-func (s *Server) CreateProvider(w http.ResponseWriter, r *http.Request) {
+// Idempotency-Key handling happens in middleware, so params are unused here.
+func (s *Server) CreateProvider(w http.ResponseWriter, r *http.Request, _ CreateProviderParams) {
 	var req CreateProviderRequest
 	if err := decode(w, r, &req); err != nil {
 		s.writeError(w, r, err)
@@ -137,7 +142,7 @@ func (s *Server) ListSlots(w http.ResponseWriter, r *http.Request, id ID, params
 }
 
 // CreateBooking handles POST /v1/bookings: it creates a hold.
-func (s *Server) CreateBooking(w http.ResponseWriter, r *http.Request) {
+func (s *Server) CreateBooking(w http.ResponseWriter, r *http.Request, _ CreateBookingParams) {
 	var req CreateBookingRequest
 	if err := decode(w, r, &req); err != nil {
 		s.writeError(w, r, err)
@@ -173,13 +178,24 @@ func (s *Server) GetBooking(w http.ResponseWriter, r *http.Request, id ID) {
 }
 
 // ConfirmBooking handles POST /v1/bookings/{id}/confirm.
-func (s *Server) ConfirmBooking(w http.ResponseWriter, r *http.Request, _ ID) {
-	s.writeError(w, r, fmt.Errorf("confirm: %w", errNotImplemented))
+func (s *Server) ConfirmBooking(w http.ResponseWriter, r *http.Request, id ID, _ ConfirmBookingParams) {
+	s.writeBooking(w, r, s.svc.Confirm, id)
 }
 
 // CancelBooking handles POST /v1/bookings/{id}/cancel.
-func (s *Server) CancelBooking(w http.ResponseWriter, r *http.Request, _ ID) {
-	s.writeError(w, r, fmt.Errorf("cancel: %w", errNotImplemented))
+func (s *Server) CancelBooking(w http.ResponseWriter, r *http.Request, id ID, _ CancelBookingParams) {
+	s.writeBooking(w, r, s.svc.Cancel, id)
+}
+
+func (s *Server) writeBooking(w http.ResponseWriter, r *http.Request,
+	op func(context.Context, uuid.UUID) (booking.Booking, error), id uuid.UUID,
+) {
+	b, err := op(r.Context(), id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, r, http.StatusOK, toAPIBooking(b))
 }
 
 // decode reads exactly one JSON object, rejecting unknown fields and bodies over 1 MiB.
@@ -260,8 +276,5 @@ func toAPIBooking(b booking.Booking) Booking {
 	return out
 }
 
-// Transport-level errors (domain errors live in package booking).
-var (
-	errBadRequest     = errors.New("bad request")
-	errNotImplemented = errors.New("not implemented")
-)
+// errBadRequest marks malformed requests (domain errors live in package booking).
+var errBadRequest = errors.New("bad request")
