@@ -29,6 +29,18 @@ type Booking struct {
 	UpdatedAt     time.Time
 }
 
+type IdempotencyKey struct {
+	Key             string
+	RequestHash     []byte
+	Status          string
+	ResponseCode    pgtype.Int4
+	ResponseHeaders []byte
+	ResponseBody    []byte
+	CreatedAt       time.Time
+	LockedAt        time.Time
+	CompletedAt     *time.Time
+}
+
 type Provider struct {
 	ID        uuid.UUID
 	Name      string

@@ -12,6 +12,114 @@ import (
 	"github.com/google/uuid"
 )
 
+const cancelBooking = `-- name: CancelBooking :one
+UPDATE bookings
+SET status = 'cancelled', updated_at = now()
+WHERE id = $1
+  AND (status = 'confirmed' OR (status = 'held' AND hold_expires_at > now()))
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at
+`
+
+type CancelBookingRow struct {
+	ID            uuid.UUID
+	ProviderID    uuid.UUID
+	CustomerID    uuid.UUID
+	StartAt       time.Time
+	EndAt         time.Time
+	Status        string
+	HoldExpiresAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+func (q *Queries) CancelBooking(ctx context.Context, id uuid.UUID) (CancelBookingRow, error) {
+	row := q.db.QueryRow(ctx, cancelBooking, id)
+	var i CancelBookingRow
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.CustomerID,
+		&i.StartAt,
+		&i.EndAt,
+		&i.Status,
+		&i.HoldExpiresAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const confirmHold = `-- name: ConfirmHold :one
+UPDATE bookings
+SET status = 'confirmed', updated_at = now()
+WHERE id = $1 AND status = 'held' AND hold_expires_at > now()
+RETURNING id, provider_id, customer_id,
+  lower(during)::timestamptz AS start_at,
+  upper(during)::timestamptz AS end_at,
+  status, hold_expires_at, created_at, updated_at
+`
+
+type ConfirmHoldRow struct {
+	ID            uuid.UUID
+	ProviderID    uuid.UUID
+	CustomerID    uuid.UUID
+	StartAt       time.Time
+	EndAt         time.Time
+	Status        string
+	HoldExpiresAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// Conditional update: the WHERE clause is the state machine guard, so there is
+// no read-then-write race. Zero rows means the transition is not allowed.
+func (q *Queries) ConfirmHold(ctx context.Context, id uuid.UUID) (ConfirmHoldRow, error) {
+	row := q.db.QueryRow(ctx, confirmHold, id)
+	var i ConfirmHoldRow
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderID,
+		&i.CustomerID,
+		&i.StartAt,
+		&i.EndAt,
+		&i.Status,
+		&i.HoldExpiresAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const expireLapsedHolds = `-- name: ExpireLapsedHolds :execrows
+UPDATE bookings
+SET status = 'expired', updated_at = now()
+WHERE provider_id = $1
+  AND status = 'held'
+  AND hold_expires_at <= now()
+  AND during && tstzrange($2::timestamptz, $3::timestamptz, '[)')
+`
+
+type ExpireLapsedHoldsParams struct {
+	ProviderID uuid.UUID
+	StartAt    time.Time
+	EndAt      time.Time
+}
+
+// The exclusion constraint cannot reference now(), so a lapsed hold keeps
+// blocking its range until something marks it expired. Holding a range first
+// expires lapsed holds overlapping it (same transaction); the scheduler
+// expires the rest.
+func (q *Queries) ExpireLapsedHolds(ctx context.Context, arg ExpireLapsedHoldsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, expireLapsedHolds, arg.ProviderID, arg.StartAt, arg.EndAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getBooking = `-- name: GetBooking :one
 SELECT id, provider_id, customer_id,
   lower(during)::timestamptz AS start_at,
@@ -60,6 +168,7 @@ VALUES (
   'held',
   now() + make_interval(secs => $6::float8)
 )
+ON CONFLICT ON CONSTRAINT bookings_no_overlap DO NOTHING
 RETURNING id, provider_id, customer_id,
   lower(during)::timestamptz AS start_at,
   upper(during)::timestamptz AS end_at,
@@ -87,6 +196,10 @@ type InsertHoldRow struct {
 	UpdatedAt     time.Time
 }
 
+// ON CONFLICT DO NOTHING (rather than catching 23P01) matters under
+// concurrency: a plain INSERT of conflicting ranges can deadlock (40P01), each
+// transaction waiting on the other's uncommitted row. Speculative insertion
+// avoids that; a conflict returns no row, which the store maps to ErrSlotTaken.
 func (q *Queries) InsertHold(ctx context.Context, arg InsertHoldParams) (InsertHoldRow, error) {
 	row := q.db.QueryRow(ctx, insertHold,
 		arg.ID,
@@ -117,6 +230,7 @@ SELECT lower(during)::timestamptz AS start_at,
 FROM bookings
 WHERE provider_id = $1
   AND status IN ('held', 'confirmed')
+  AND (status = 'confirmed' OR hold_expires_at > now())
   AND during && tstzrange($2::timestamptz, $3::timestamptz, '[)')
 ORDER BY lower(during)
 `
@@ -132,8 +246,8 @@ type ListBusyIntervalsRow struct {
 	EndAt   time.Time
 }
 
-// Active bookings use the same predicate as the bookings_no_overlap constraint,
-// so slot listing and the constraint agree on what "taken" means.
+// Bookings that currently block their range: confirmed, or held and not lapsed.
+// The status IN (...) term lets the planner use the partial exclusion index.
 func (q *Queries) ListBusyIntervals(ctx context.Context, arg ListBusyIntervalsParams) ([]ListBusyIntervalsRow, error) {
 	rows, err := q.db.Query(ctx, listBusyIntervals, arg.ProviderID, arg.FromAt, arg.ToAt)
 	if err != nil {
