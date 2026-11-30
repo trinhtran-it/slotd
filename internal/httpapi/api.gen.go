@@ -41,16 +41,17 @@ func (e BookingStatus) Valid() bool {
 
 // Defines values for ProblemCode.
 const (
-	BadRequest          ProblemCode = "bad_request"
-	HoldExpired         ProblemCode = "hold_expired"
-	Internal            ProblemCode = "internal"
-	InvalidInput        ProblemCode = "invalid_input"
-	InvalidTransition   ProblemCode = "invalid_transition"
-	NotFound            ProblemCode = "not_found"
-	NotImplemented      ProblemCode = "not_implemented"
-	OutsideAvailability ProblemCode = "outside_availability"
-	SlotTaken           ProblemCode = "slot_taken"
-	Unavailable         ProblemCode = "unavailable"
+	BadRequest            ProblemCode = "bad_request"
+	HoldExpired           ProblemCode = "hold_expired"
+	IdempotencyInProgress ProblemCode = "idempotency_in_progress"
+	IdempotencyKeyReused  ProblemCode = "idempotency_key_reused"
+	Internal              ProblemCode = "internal"
+	InvalidInput          ProblemCode = "invalid_input"
+	InvalidTransition     ProblemCode = "invalid_transition"
+	NotFound              ProblemCode = "not_found"
+	OutsideAvailability   ProblemCode = "outside_availability"
+	SlotTaken             ProblemCode = "slot_taken"
+	Unavailable           ProblemCode = "unavailable"
 )
 
 // Valid indicates whether the value is a known member of the ProblemCode enum.
@@ -60,6 +61,10 @@ func (e ProblemCode) Valid() bool {
 		return true
 	case HoldExpired:
 		return true
+	case IdempotencyInProgress:
+		return true
+	case IdempotencyKeyReused:
+		return true
 	case Internal:
 		return true
 	case InvalidInput:
@@ -67,8 +72,6 @@ func (e ProblemCode) Valid() bool {
 	case InvalidTransition:
 		return true
 	case NotFound:
-		return true
-	case NotImplemented:
 		return true
 	case OutsideAvailability:
 		return true
@@ -212,6 +215,36 @@ type Weekday string
 // ID defines model for ID.
 type ID = openapi_types.UUID
 
+// IdempotencyKey defines model for IdempotencyKey.
+type IdempotencyKey = string
+
+// IdempotencyKeyOptional defines model for IdempotencyKeyOptional.
+type IdempotencyKeyOptional = string
+
+// CreateBookingParams defines parameters for CreateBooking.
+type CreateBookingParams struct {
+	// IdempotencyKey Client-generated unique key (e.g. a UUID) for safe retries.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// CancelBookingParams defines parameters for CancelBooking.
+type CancelBookingParams struct {
+	// IdempotencyKey Client-generated unique key (e.g. a UUID) for safe retries.
+	IdempotencyKey *IdempotencyKeyOptional `json:"Idempotency-Key,omitempty"`
+}
+
+// ConfirmBookingParams defines parameters for ConfirmBooking.
+type ConfirmBookingParams struct {
+	// IdempotencyKey Client-generated unique key (e.g. a UUID) for safe retries.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// CreateProviderParams defines parameters for CreateProvider.
+type CreateProviderParams struct {
+	// IdempotencyKey Client-generated unique key (e.g. a UUID) for safe retries.
+	IdempotencyKey *IdempotencyKeyOptional `json:"Idempotency-Key,omitempty"`
+}
+
 // ListSlotsParams defines parameters for ListSlots.
 type ListSlotsParams struct {
 	From time.Time `form:"from" json:"from"`
@@ -234,19 +267,19 @@ type SetAvailabilityJSONRequestBody = Availability
 type ServerInterface interface {
 	// CreateBooking Hold a time range
 	// (POST /v1/bookings)
-	CreateBooking(w http.ResponseWriter, r *http.Request)
+	CreateBooking(w http.ResponseWriter, r *http.Request, params CreateBookingParams)
 	// GetBooking Read a booking
 	// (GET /v1/bookings/{id})
 	GetBooking(w http.ResponseWriter, r *http.Request, id ID)
 	// CancelBooking Cancel a booking
 	// (POST /v1/bookings/{id}/cancel)
-	CancelBooking(w http.ResponseWriter, r *http.Request, id ID)
+	CancelBooking(w http.ResponseWriter, r *http.Request, id ID, params CancelBookingParams)
 	// ConfirmBooking Confirm a held booking
 	// (POST /v1/bookings/{id}/confirm)
-	ConfirmBooking(w http.ResponseWriter, r *http.Request, id ID)
+	ConfirmBooking(w http.ResponseWriter, r *http.Request, id ID, params ConfirmBookingParams)
 	// CreateProvider Create a provider
 	// (POST /v1/providers)
-	CreateProvider(w http.ResponseWriter, r *http.Request)
+	CreateProvider(w http.ResponseWriter, r *http.Request, params CreateProviderParams)
 	// SetAvailability Replace a provider's weekly availability
 	// (PUT /v1/providers/{id}/availability)
 	SetAvailability(w http.ResponseWriter, r *http.Request, id ID)
@@ -267,8 +300,39 @@ type MiddlewareFunc func(http.Handler) http.Handler
 // CreateBooking operation middleware
 func (siw *ServerInterfaceWrapper) CreateBooking(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateBookingParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.CreateBooking(w, r)
+		siw.Handler.CreateBooking(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -319,8 +383,32 @@ func (siw *ServerInterfaceWrapper) CancelBooking(w http.ResponseWriter, r *http.
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CancelBookingParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKeyOptional
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.CancelBooking(w, r, id)
+		siw.Handler.CancelBooking(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -345,8 +433,36 @@ func (siw *ServerInterfaceWrapper) ConfirmBooking(w http.ResponseWriter, r *http
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ConfirmBookingParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ConfirmBooking(w, r, id)
+		siw.Handler.ConfirmBooking(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -359,8 +475,35 @@ func (siw *ServerInterfaceWrapper) ConfirmBooking(w http.ResponseWriter, r *http
 // CreateProvider operation middleware
 func (siw *ServerInterfaceWrapper) CreateProvider(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateProviderParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKeyOptional
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.CreateProvider(w, r)
+		siw.Handler.CreateProvider(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
