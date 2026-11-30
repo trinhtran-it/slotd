@@ -19,10 +19,17 @@ type fakeStore struct {
 	busy      []availability.Interval
 	held      []Booking
 	heldTTL   time.Duration
+	bookings  map[uuid.UUID]Booking // for confirm/cancel; mirrors the SQL guards
+	now       time.Time
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{providers: map[uuid.UUID]Provider{}, rules: map[uuid.UUID][]availability.Rule{}}
+	return &fakeStore{
+		providers: map[uuid.UUID]Provider{},
+		rules:     map[uuid.UUID][]availability.Rule{},
+		bookings:  map[uuid.UUID]Booking{},
+		now:       testNow,
+	}
 }
 
 func (f *fakeStore) CreateProvider(_ context.Context, p Provider) (Provider, error) {
@@ -60,8 +67,36 @@ func (f *fakeStore) InsertHold(_ context.Context, b Booking, ttl time.Duration) 
 	return b, nil
 }
 
-func (f *fakeStore) GetBooking(context.Context, uuid.UUID) (Booking, error) {
-	return Booking{}, ErrNotFound
+func (f *fakeStore) GetBooking(_ context.Context, id uuid.UUID) (Booking, error) {
+	b, ok := f.bookings[id]
+	if !ok {
+		return Booking{}, ErrNotFound
+	}
+	return b, nil
+}
+
+func (f *fakeStore) unexpiredHold(b Booking) bool {
+	return b.Status == StatusHeld && b.HoldExpiresAt.After(f.now)
+}
+
+func (f *fakeStore) ConfirmHold(_ context.Context, id uuid.UUID) (Booking, bool, error) {
+	b, ok := f.bookings[id]
+	if !ok || !f.unexpiredHold(b) {
+		return Booking{}, false, nil
+	}
+	b.Status = StatusConfirmed
+	f.bookings[id] = b
+	return b, true, nil
+}
+
+func (f *fakeStore) CancelBooking(_ context.Context, id uuid.UUID) (Booking, bool, error) {
+	b, ok := f.bookings[id]
+	if !ok || (b.Status != StatusConfirmed && !f.unexpiredHold(b)) {
+		return Booking{}, false, nil
+	}
+	b.Status = StatusCancelled
+	f.bookings[id] = b
+	return b, true, nil
 }
 
 // Monday 2026-01-12 08:00 UTC; the test provider is in Europe/Berlin (UTC+1).
@@ -190,11 +225,13 @@ func TestService_Hold(t *testing.T) {
 		start    time.Time
 		duration time.Duration
 		customer uuid.UUID
+		adjacent bool // add a 12:00-14:00 local rule touching the default 09:00-12:00
 		wantErr  error
 	}{
 		{name: "inside availability", start: at(9, 0), duration: time.Hour, customer: customer},
 		{name: "any start inside the window", start: at(9, 15), duration: 45 * time.Minute, customer: customer},
 		{name: "runs past window end", start: at(10, 30), duration: time.Hour, customer: customer, wantErr: ErrOutsideAvailability},
+		{name: "spans two touching rules", start: at(10, 30), duration: time.Hour, customer: customer, adjacent: true},
 		{name: "before window", start: at(7, 0), duration: time.Hour, customer: customer, wantErr: ErrInvalidInput}, // also in the past
 		{name: "in the past", start: at(7, 59), duration: time.Hour, customer: customer, wantErr: ErrInvalidInput},
 		{name: "missing customer", start: at(9, 0), duration: time.Hour, wantErr: ErrInvalidInput},
@@ -203,6 +240,9 @@ func TestService_Hold(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc, store, pid := newTestService(t)
+			if tt.adjacent {
+				store.rules[pid] = append(store.rules[pid], availability.Rule{Weekday: time.Monday, Start: 12 * 60, End: 14 * 60})
+			}
 			b, err := svc.Hold(t.Context(), HoldRequest{ProviderID: pid, CustomerID: tt.customer, Start: tt.start, Duration: tt.duration})
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tt.wantErr)
@@ -227,6 +267,57 @@ func TestService_Hold_UnknownProvider(t *testing.T) {
 	svc, _, _ := newTestService(t)
 	_, err := svc.Hold(t.Context(), HoldRequest{ProviderID: uuid.New(), CustomerID: uuid.New(), Start: testNow.Add(time.Hour), Duration: time.Hour})
 	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestService_ConfirmAndCancel(t *testing.T) {
+	future, past := testNow.Add(5*time.Minute), testNow.Add(-time.Second)
+
+	tests := []struct {
+		name       string
+		status     Status
+		expiresAt  time.Time
+		action     string // "confirm" or "cancel"
+		wantStatus Status
+		wantErr    error
+	}{
+		{name: "confirm live hold", status: StatusHeld, expiresAt: future, action: "confirm", wantStatus: StatusConfirmed},
+		{name: "confirm lapsed hold", status: StatusHeld, expiresAt: past, action: "confirm", wantErr: ErrHoldExpired},
+		{name: "confirm twice", status: StatusConfirmed, expiresAt: future, action: "confirm", wantErr: ErrInvalidTransition},
+		{name: "confirm cancelled", status: StatusCancelled, expiresAt: future, action: "confirm", wantErr: ErrInvalidTransition},
+		{name: "confirm expired", status: StatusExpired, expiresAt: past, action: "confirm", wantErr: ErrInvalidTransition},
+		{name: "cancel live hold", status: StatusHeld, expiresAt: future, action: "cancel", wantStatus: StatusCancelled},
+		{name: "cancel confirmed", status: StatusConfirmed, expiresAt: past, action: "cancel", wantStatus: StatusCancelled},
+		{name: "cancel lapsed hold", status: StatusHeld, expiresAt: past, action: "cancel", wantErr: ErrHoldExpired},
+		{name: "cancel twice", status: StatusCancelled, expiresAt: future, action: "cancel", wantErr: ErrInvalidTransition},
+		{name: "cancel expired", status: StatusExpired, expiresAt: past, action: "cancel", wantErr: ErrInvalidTransition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, store, _ := newTestService(t)
+			id := uuid.New()
+			exp := tt.expiresAt
+			store.bookings[id] = Booking{ID: id, Status: tt.status, HoldExpiresAt: &exp}
+
+			act := svc.Confirm
+			if tt.action == "cancel" {
+				act = svc.Cancel
+			}
+			b, err := act(t.Context(), id)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && b.Status != tt.wantStatus {
+				t.Fatalf("status = %s, want %s", b.Status, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestService_Confirm_UnknownBooking(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	if _, err := svc.Confirm(t.Context(), uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("error = %v, want ErrNotFound", err)
 	}
 }
