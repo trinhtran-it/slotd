@@ -356,3 +356,35 @@ func TestIntervalOverlapsAndContains(t *testing.T) {
 		})
 	}
 }
+
+func TestMerge(t *testing.T) {
+	base := ts(t, "2026-01-12T00:00:00Z")
+	iv := func(startH, endH int) Interval {
+		return Interval{Start: base.Add(time.Duration(startH) * time.Hour), End: base.Add(time.Duration(endH) * time.Hour)}
+	}
+	tests := []struct {
+		name string
+		in   []Interval
+		want []Interval
+	}{
+		{name: "empty", in: nil, want: nil},
+		{name: "touching merge", in: []Interval{iv(12, 17), iv(9, 12)}, want: []Interval{iv(9, 17)}},
+		{name: "overlapping merge", in: []Interval{iv(9, 13), iv(12, 17)}, want: []Interval{iv(9, 17)}},
+		{name: "contained absorbed", in: []Interval{iv(9, 17), iv(10, 11)}, want: []Interval{iv(9, 17)}},
+		{name: "gap kept", in: []Interval{iv(9, 12), iv(13, 17)}, want: []Interval{iv(9, 12), iv(13, 17)}},
+		{name: "across midnight", in: []Interval{iv(0, 24), iv(24, 48)}, want: []Interval{iv(0, 48)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Merge(tt.in)
+			if len(got) != len(tt.want) {
+				t.Fatalf("Merge = %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if !got[i].Start.Equal(tt.want[i].Start) || !got[i].End.Equal(tt.want[i].End) {
+					t.Fatalf("Merge = %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}
