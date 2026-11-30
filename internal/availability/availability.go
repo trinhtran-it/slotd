@@ -152,6 +152,29 @@ func Slots(windows []Interval, from, to time.Time, d time.Duration, busy []Inter
 	return out
 }
 
+// Merge coalesces overlapping or touching intervals into a sorted, disjoint
+// list. Use it to ask "is this range available?": rules 09:00-12:00 and
+// 12:00-17:00 together cover 11:30-12:30 even though neither does alone.
+func Merge(intervals []Interval) []Interval {
+	if len(intervals) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(intervals)
+	slices.SortFunc(sorted, func(a, b Interval) int { return a.Start.Compare(b.Start) })
+	out := []Interval{sorted[0]}
+	for _, iv := range sorted[1:] {
+		last := &out[len(out)-1]
+		if iv.Start.After(last.End) {
+			out = append(out, iv)
+			continue
+		}
+		if iv.End.After(last.End) {
+			last.End = iv.End
+		}
+	}
+	return out
+}
+
 func overlapsAny(busy []Interval, slot Interval) bool {
 	for _, b := range busy {
 		if b.Overlaps(slot) {
