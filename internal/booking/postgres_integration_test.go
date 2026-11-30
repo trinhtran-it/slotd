@@ -17,18 +17,22 @@ import (
 	"github.com/trinhtran-it/slotd/internal/platform/db/dbtest"
 )
 
-var testPool *pgxpool.Pool
+var (
+	testPool *pgxpool.Pool
+	testURL  string
+)
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	pool, cleanup, err := dbtest.Start(ctx)
+	tdb, err := dbtest.Start(ctx)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "integration setup:", err)
 		os.Exit(1)
 	}
-	testPool = pool
+	testPool = tdb.Pool
+	testURL = tdb.URL // used by the locking benchmarks
 	code := m.Run()
-	cleanup()
+	tdb.Close()
 	os.Exit(code)
 }
 
