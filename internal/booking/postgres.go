@@ -110,8 +110,8 @@ func (s *PostgresStore) BusyIntervals(ctx context.Context, providerID uuid.UUID,
 
 // InsertHold inserts b as held, expiring ttl after the database's now().
 // In the same transaction it first expires lapsed holds overlapping b, so they
-// stop blocking, and records booking.expired / booking.held events in the
-// outbox. It returns ErrSlotTaken if an active booking overlaps; then nothing
+// stop blocking, records booking.expired / booking.held events in the outbox,
+// and schedules the expire_hold job for the new hold. It returns ErrSlotTaken if an active booking overlaps; then nothing
 // (including the expirations) is committed.
 func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Duration) (Booking, error) {
 	var out Booking
@@ -144,7 +144,10 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 			return mapErr(err, "provider", b.ProviderID)
 		}
 		out = toBooking(sqlc.GetBookingRow(row))
-		return emit(ctx, q, events.TypeBookingHeld, out)
+		if err = emit(ctx, q, events.TypeBookingHeld, out); err != nil {
+			return err
+		}
+		return enqueueExpiry(ctx, q, out)
 	})
 	if err != nil {
 		return Booking{}, err
@@ -153,13 +156,14 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 }
 
 // ConfirmHold moves a held, unexpired booking to confirmed in one conditional
-// UPDATE and records booking.confirmed in the same transaction. ok is false if
-// no row matched (missing, expired or wrong status); then no event is written.
+// UPDATE, records booking.confirmed and schedules the send_reminder job, all in
+// one transaction. ok is false if no row matched (missing, expired or wrong
+// status); then nothing is written.
 func (s *PostgresStore) ConfirmHold(ctx context.Context, id uuid.UUID) (Booking, bool, error) {
 	return s.transition(ctx, id, events.TypeBookingConfirmed, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
 		row, err := q.ConfirmHold(ctx, id)
 		return sqlc.GetBookingRow(row), err
-	})
+	}, enqueueReminder)
 }
 
 // CancelBooking moves a confirmed or unexpired held booking to cancelled in one
@@ -168,12 +172,13 @@ func (s *PostgresStore) CancelBooking(ctx context.Context, id uuid.UUID) (Bookin
 	return s.transition(ctx, id, events.TypeBookingCancelled, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
 		row, err := q.CancelBooking(ctx, id)
 		return sqlc.GetBookingRow(row), err
-	})
+	}, nil)
 }
 
 func (s *PostgresStore) transition(
 	ctx context.Context, id uuid.UUID, eventType string,
 	update func(*sqlc.Queries) (sqlc.GetBookingRow, error),
+	then func(context.Context, *sqlc.Queries, Booking) error, // optional, in the same transaction
 ) (b Booking, ok bool, err error) {
 	err = db.WithTx(ctx, s.pool, func(q *sqlc.Queries) error {
 		row, uerr := update(q)
@@ -184,7 +189,13 @@ func (s *PostgresStore) transition(
 			return fmt.Errorf("booking %s: %w", id, uerr)
 		}
 		b, ok = toBooking(row), true
-		return emit(ctx, q, eventType, b)
+		if eerr := emit(ctx, q, eventType, b); eerr != nil {
+			return eerr
+		}
+		if then != nil {
+			return then(ctx, q, b)
+		}
+		return nil
 	})
 	if err != nil {
 		return Booking{}, false, err
@@ -195,7 +206,11 @@ func (s *PostgresStore) transition(
 // emit records an event about b in the outbox, inside the caller's transaction.
 // OccurredAt is the row's updated_at, i.e. the database's clock at the change.
 func emit(ctx context.Context, q *sqlc.Queries, eventType string, b Booking) error {
-	env, err := events.New(eventType, b.UpdatedAt, events.Booking{
+	return emitAt(ctx, q, eventType, b, b.UpdatedAt)
+}
+
+func emitAt(ctx context.Context, q *sqlc.Queries, eventType string, b Booking, occurredAt time.Time) error {
+	env, err := events.New(eventType, occurredAt, events.Booking{
 		BookingID:     b.ID,
 		ProviderID:    b.ProviderID,
 		CustomerID:    b.CustomerID,
