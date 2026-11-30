@@ -14,8 +14,10 @@ export DATABASE_URL
 # Pinned tool versions. Tools run via `go run pkg@version` so they stay out of go.mod.
 GOOSE_VERSION       := v3.30.2
 GOVULNCHECK_VERSION := v1.10.0
+BENCHSTAT_VERSION   := v0.0.0-20261117185222-4febdb082b2c
 GOOSE               := go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
 GOVULNCHECK         := go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+BENCHSTAT           := go run golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION)
 # golangci-lint is a prebuilt binary (upstream advises against `go run`); keep in sync with CI.
 GOLANGCI_LINT       ?= golangci-lint
 
@@ -60,8 +62,17 @@ test-int: ## Run unit + integration tests (needs Docker for testcontainers)
 	go test -race -count=1 -tags=integration ./...
 
 .PHONY: bench
-bench: ## Run benchmarks
+bench: ## Run benchmarks (pure code; see bench-locking for database ones)
 	go test -run='^$$' -bench=. -benchmem ./...
+
+.PHONY: stress
+stress: ## Concurrency proof: 1000 concurrent holds on one slot, 20 runs, race detector
+	go test -race -count=20 -tags=integration -run '^TestHold_ConcurrentSameSlot_ExactlyOneWins$$' -v ./internal/booking/ | grep -E '^(--- |ok|FAIL)'
+
+.PHONY: bench-locking
+bench-locking: ## ADR-002: benchmark double-booking strategies against real Postgres
+	go test -tags=integration -run '^$$' -bench BenchmarkLocking -benchtime 2s -count 6 ./internal/booking/ | tee bench-locking.out
+	$(BENCHSTAT) bench-locking.out
 
 .PHONY: vuln
 vuln: ## Scan dependencies and stdlib for known vulnerabilities

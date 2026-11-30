@@ -5,8 +5,28 @@
 A booking engine in Go that guarantees no double bookings under concurrency, with a
 transactional outbox, a Postgres-backed delayed-job scheduler and end-to-end observability.
 
-> **Status:** Phase 1 (foundation): providers, weekly availability, slot listing and
-> holds work end to end. Confirm/cancel, idempotency keys and events come next.
+> **Status:** Phase 2 (concurrency correctness): holds, confirm/cancel and idempotency
+> keys work end to end and are proven under concurrency. Events (outbox) come next.
+
+## The proof
+
+1000 goroutines released at the same instant try to hold the same slot. Exactly one wins;
+the other 999 get `ErrSlotTaken`. Repeated 20 times under the race detector:
+
+```sh
+make stress   # go test -race -count=20 -run TestHold_ConcurrentSameSlot_ExactlyOneWins
+```
+
+```
+--- PASS: TestHold_ConcurrentSameSlot_ExactlyOneWins (0.52s)   × 20
+ok   github.com/trinhtran-it/slotd/internal/booking
+```
+
+Further tests check the invariant itself rather than a count (200 racing,
+partially overlapping holds leave zero overlapping active bookings), 100 concurrent
+confirms of one hold (exactly one succeeds), and confirm racing cancel (never ends in an
+illegal state). Why an exclusion constraint, and why `ON CONFLICT DO NOTHING` rather than
+a plain `INSERT`: [ADR-002](docs/adr/002-preventing-double-booking.md), with benchmarks.
 
 ## Quickstart
 
@@ -35,9 +55,15 @@ curl -s -G localhost:8080/v1/providers/$PID/slots \
   --data-urlencode from=2030-01-07T00:00:00+01:00 \
   --data-urlencode to=2030-01-08T00:00:00+01:00 -d duration=60 | jq
 
-# 4. Hold 10:00 Berlin (09:00Z). Repeat it to get 409 slot_taken.
-curl -s -X POST localhost:8080/v1/bookings -H 'Content-Type: application/json' \
-  -d "{\"provider_id\":\"$PID\",\"customer_id\":\"$(uuidgen)\",\"start\":\"2030-01-07T09:00:00Z\",\"duration\":60}" | jq
+# 4. Hold 10:00 Berlin (09:00Z). Resending with the same key replays the response;
+#    a new key gets 409 slot_taken.
+BID=$(curl -s -X POST localhost:8080/v1/bookings -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -d "{\"provider_id\":\"$PID\",\"customer_id\":\"$(uuidgen)\",\"start\":\"2030-01-07T09:00:00Z\",\"duration\":60}" | jq -r .id)
+
+# 5. Confirm it (within the 10-minute hold), then cancel to free the slot
+curl -s -X POST localhost:8080/v1/bookings/$BID/confirm -H "Idempotency-Key: $(uuidgen)" | jq .status
+curl -s -X POST localhost:8080/v1/bookings/$BID/cancel | jq .status
 ```
 
 | Service | URL |
@@ -60,19 +86,42 @@ Contract: [`api/openapi.yaml`](api/openapi.yaml). Types and routing are generate
 | POST | `/v1/providers` | create provider |
 | PUT | `/v1/providers/{id}/availability` | replace weekly rules |
 | GET | `/v1/providers/{id}/slots?from=&to=&duration=` | list free slots |
-| POST | `/v1/bookings` | hold a time range |
+| POST | `/v1/bookings` | hold a time range (`Idempotency-Key` required) |
+| POST | `/v1/bookings/{id}/confirm` | confirm a hold (`Idempotency-Key` required) |
+| POST | `/v1/bookings/{id}/cancel` | cancel (key optional) |
 | GET | `/v1/bookings/{id}` | read booking |
-| POST | `/v1/bookings/{id}/confirm` · `/cancel` | *not implemented yet (501)* |
 
 Errors are RFC 9457 `application/problem+json` with a stable `code`
-(`invalid_input`, `not_found`, `slot_taken`, `outside_availability`, …) and the request ID.
+(`invalid_input`, `not_found`, `slot_taken`, `hold_expired`, `invalid_transition`, …) and
+the request ID.
+
+**Idempotency keys** (`Idempotency-Key` header on POST):
+
+| Situation | Response |
+|---|---|
+| New key | execute, store the response |
+| Same key, same request, completed | replay stored response, `Idempotent-Replayed: true` |
+| Same key, same request, still running | `409 idempotency_in_progress` |
+| Same key, different request | `422 idempotency_key_reused` |
+| First attempt returned 5xx | key released, retry executes again |
+
+"Same request" compares method, path and the JSON body in canonical form, so key order
+and whitespace don't matter. A key whose owner crashed is taken over after a 2-minute lease.
 
 ## How it works
 
 - **No double booking:** a Postgres exclusion constraint
   (`EXCLUDE USING gist (provider_id WITH =, during WITH &&) WHERE status IN ('held','confirmed')`)
-  rejects overlapping active bookings, so concurrent holds can't both succeed. The violation
-  (`23P01`) maps to `409 slot_taken`.
+  rejects overlapping active bookings, so concurrent holds can't both succeed. Holds insert
+  with `ON CONFLICT DO NOTHING`: a plain `INSERT` of conflicting ranges can deadlock under
+  concurrency ([ADR-002](docs/adr/002-preventing-double-booking.md)).
+- **No read-then-write races on transitions:** confirm and cancel are single conditional
+  `UPDATE … WHERE status = 'held' AND hold_expires_at > now() RETURNING …`. Only when no row
+  matches is the booking read, to return the precise error (`hold_expired`,
+  `invalid_transition`, `not_found`).
+- **Holds expire on time:** the constraint can't reference `now()`, so a new hold first marks
+  lapsed overlapping holds `expired` in the same transaction, and slot listing ignores lapsed
+  holds. (The scheduler will expire the rest and emit events.)
 - **Slots are computed, never stored:** availability windows minus active bookings, in the
   pure package `internal/availability`.
 - **DST-correct:** rules are wall-clock times in the provider's IANA zone. A 09:00–17:00 rule
@@ -88,6 +137,8 @@ Errors are RFC 9457 `application/problem+json` with a stable `code`
 make lint       # golangci-lint
 make test       # unit tests, race detector
 make test-int   # + integration tests against real Postgres (testcontainers; needs Docker)
+make stress     # the 1000-goroutine proof, 20 runs, -race
+make bench-locking  # ADR-002 benchmarks
 make gen        # regenerate sqlc + OpenAPI code after editing queries/ or api/openapi.yaml
 make vuln       # govulncheck
 ```
@@ -100,6 +151,7 @@ cmd/worker/               outbox relay + scheduler + consumers
 internal/availability/    pure slot computation (no DB)
 internal/booking/         domain, service, Postgres store
 internal/httpapi/         HTTP handlers, error mapping (generated server in api.gen.go)
+internal/idempotency/     Idempotency-Key middleware + Postgres store
 internal/outbox/          writer + relay
 internal/scheduler/       job queue, worker pool, reaper
 internal/platform/        config, logging, db (+ sqlc), httpx
@@ -114,3 +166,4 @@ loadtest/                 k6 scripts
 ## Architecture decisions
 
 - [ADR-001: Modular monolith with two binaries](docs/adr/001-modular-monolith-two-binaries.md)
+- [ADR-002: Preventing double booking](docs/adr/002-preventing-double-booking.md)
