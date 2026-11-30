@@ -19,6 +19,11 @@ func TestNotificationFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	data.Status = "confirmed"
+	reminder, err := events.New(events.TypeBookingReminderDue, time.Now(), data)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	tests := []struct {
 		name    string
@@ -29,6 +34,11 @@ func TestNotificationFor(t *testing.T) {
 	}{
 		{name: "held mentions confirm deadline", env: held, wantOK: true, check: func(t *testing.T, n Notification) {
 			if n.CustomerID != data.CustomerID || n.EventID != held.ID || !strings.Contains(n.Body, "Confirm before 2030-01-07T09:10:00Z") {
+				t.Fatalf("notification = %+v", n)
+			}
+		}},
+		{name: "reminder names the start", env: reminder, wantOK: true, check: func(t *testing.T, n Notification) {
+			if !strings.HasPrefix(n.Subject, "Reminder") || !strings.Contains(n.Body, "starts at 2030-01-07T10:00:00Z") {
 				t.Fatalf("notification = %+v", n)
 			}
 		}},
