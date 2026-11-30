@@ -19,6 +19,7 @@ func TestLoad_Defaults(t *testing.T) {
 	want := Config{
 		HTTPAddr:        ":8080",
 		DatabaseURL:     "postgres://u:p@localhost:5432/db",
+		NATSURL:         "nats://localhost:4222",
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 15 * time.Second,
 		HoldTTL:         10 * time.Minute,
@@ -69,8 +70,9 @@ func TestLoad_Invalid(t *testing.T) {
 				"LOG_LEVEL":        "loud",
 				"SHUTDOWN_TIMEOUT": "soon",
 				"HOLD_TTL":         "1s",
+				"NATS_URL":         "http://nats",
 			},
-			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL"},
+			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL", "NATS_URL"},
 		},
 	}
 	for _, tt := range tests {

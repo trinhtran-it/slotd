@@ -45,6 +45,10 @@ migrate: ## Apply database migrations
 api: ## Run the API locally (needs `make up migrate`)
 	go run ./cmd/api
 
+.PHONY: worker
+worker: ## Run the worker locally: outbox relay + notifier (needs `make up migrate`)
+	go run ./cmd/worker
+
 .PHONY: gen
 gen: ## Regenerate sqlc queries and OpenAPI types (go:generate, pinned versions)
 	go generate ./...
