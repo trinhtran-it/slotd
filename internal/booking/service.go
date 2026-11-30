@@ -30,6 +30,10 @@ type Store interface {
 	BusyIntervals(ctx context.Context, providerID uuid.UUID, from, to time.Time) ([]availability.Interval, error)
 	InsertHold(ctx context.Context, b Booking, ttl time.Duration) (Booking, error)
 	GetBooking(ctx context.Context, id uuid.UUID) (Booking, error)
+	// ConfirmHold and CancelBooking are conditional updates: ok is false when
+	// the row does not exist or is not in a state the transition allows.
+	ConfirmHold(ctx context.Context, id uuid.UUID) (b Booking, ok bool, err error)
+	CancelBooking(ctx context.Context, id uuid.UUID) (b Booking, ok bool, err error)
 }
 
 // Service implements the booking use cases.
@@ -152,7 +156,9 @@ func (s *Service) Hold(ctx context.Context, req HoldRequest) (Booking, error) {
 	if err != nil {
 		return Booking{}, err
 	}
-	windows := availability.Windows(rules, loc, want.Start, want.End)
+	// Merge so a range spanning touching windows (12:00 end / 12:00 start, or
+	// midnight) counts as available.
+	windows := availability.Merge(availability.Windows(rules, loc, want.Start, want.End))
 	if !slices.ContainsFunc(windows, func(w availability.Interval) bool { return w.Contains(want) }) {
 		return Booking{}, ErrOutsideAvailability
 	}
@@ -174,6 +180,49 @@ func (s *Service) Hold(ctx context.Context, req HoldRequest) (Booking, error) {
 // GetBooking returns one booking.
 func (s *Service) GetBooking(ctx context.Context, id uuid.UUID) (Booking, error) {
 	return s.store.GetBooking(ctx, id)
+}
+
+// Confirm turns an unexpired hold into a confirmed booking.
+// Errors: ErrNotFound, ErrHoldExpired, ErrInvalidTransition.
+func (s *Service) Confirm(ctx context.Context, id uuid.UUID) (Booking, error) {
+	return s.transition(ctx, id, StatusConfirmed, s.store.ConfirmHold)
+}
+
+// Cancel cancels a confirmed booking or an unexpired hold, freeing its slot.
+// Errors: ErrNotFound, ErrHoldExpired, ErrInvalidTransition.
+func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (Booking, error) {
+	return s.transition(ctx, id, StatusCancelled, s.store.CancelBooking)
+}
+
+// transition runs a conditional update. The guard lives in the UPDATE's WHERE
+// clause, so concurrent transitions cannot both pass a check and both write.
+// Only when nothing matched does it read the row, purely to explain why.
+func (s *Service) transition(
+	ctx context.Context, id uuid.UUID, target Status,
+	update func(context.Context, uuid.UUID) (Booking, bool, error),
+) (Booking, error) {
+	b, ok, err := update(ctx, id)
+	if err != nil {
+		return Booking{}, err
+	}
+	if ok {
+		return b, nil
+	}
+	current, err := s.store.GetBooking(ctx, id)
+	if err != nil {
+		return Booking{}, err // includes ErrNotFound
+	}
+	return Booking{}, rejection(current, target)
+}
+
+// rejection explains why a conditional transition to target matched no row.
+// A booking still marked held can only have failed the expiry guard: no
+// transition ever returns a booking to held.
+func rejection(current Booking, target Status) error {
+	if current.Status == StatusHeld && current.Status.CanTransitionTo(target) {
+		return fmt.Errorf("booking %s: %w", current.ID, ErrHoldExpired)
+	}
+	return fmt.Errorf("booking %s is %s, cannot become %s: %w", current.ID, current.Status, target, ErrInvalidTransition)
 }
 
 func (s *Service) provider(ctx context.Context, id uuid.UUID) (Provider, *time.Location, error) {
