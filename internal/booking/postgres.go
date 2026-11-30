@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/trinhtran-it/slotd/internal/availability"
+	"github.com/trinhtran-it/slotd/internal/events"
+	"github.com/trinhtran-it/slotd/internal/outbox"
 	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/db/sqlc"
 )
@@ -108,15 +110,25 @@ func (s *PostgresStore) BusyIntervals(ctx context.Context, providerID uuid.UUID,
 
 // InsertHold inserts b as held, expiring ttl after the database's now().
 // In the same transaction it first expires lapsed holds overlapping b, so they
-// stop blocking. It returns ErrSlotTaken if an active booking overlaps.
+// stop blocking, and records booking.expired / booking.held events in the
+// outbox. It returns ErrSlotTaken if an active booking overlaps; then nothing
+// (including the expirations) is committed.
 func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Duration) (Booking, error) {
 	var out Booking
 	err := db.WithTx(ctx, s.pool, func(q *sqlc.Queries) error {
-		if _, err := q.ExpireLapsedHolds(ctx, sqlc.ExpireLapsedHoldsParams{
+		expired, err := q.ExpireLapsedHolds(ctx, sqlc.ExpireLapsedHoldsParams{
 			ProviderID: b.ProviderID, StartAt: b.Start, EndAt: b.End,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("expire lapsed holds: %w", err)
 		}
+		for _, row := range expired {
+			// ExpireLapsedHoldsRow and GetBookingRow select the same columns.
+			if err = emit(ctx, q, events.TypeBookingExpired, toBooking(sqlc.GetBookingRow(row))); err != nil {
+				return err
+			}
+		}
+
 		row, err := q.InsertHold(ctx, sqlc.InsertHoldParams{
 			ID:             b.ID,
 			ProviderID:     b.ProviderID,
@@ -131,9 +143,8 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 		if err != nil {
 			return mapErr(err, "provider", b.ProviderID)
 		}
-		// InsertHoldRow and GetBookingRow select the same columns, so they convert.
 		out = toBooking(sqlc.GetBookingRow(row))
-		return nil
+		return emit(ctx, q, events.TypeBookingHeld, out)
 	})
 	if err != nil {
 		return Booking{}, err
@@ -142,28 +153,61 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 }
 
 // ConfirmHold moves a held, unexpired booking to confirmed in one conditional
-// UPDATE. ok is false if no row matched (missing, expired or wrong status).
-func (s *PostgresStore) ConfirmHold(ctx context.Context, id uuid.UUID) (b Booking, ok bool, err error) {
-	row, err := s.q.ConfirmHold(ctx, id)
-	return conditionalResult(sqlc.GetBookingRow(row), err, id)
+// UPDATE and records booking.confirmed in the same transaction. ok is false if
+// no row matched (missing, expired or wrong status); then no event is written.
+func (s *PostgresStore) ConfirmHold(ctx context.Context, id uuid.UUID) (Booking, bool, error) {
+	return s.transition(ctx, id, events.TypeBookingConfirmed, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
+		row, err := q.ConfirmHold(ctx, id)
+		return sqlc.GetBookingRow(row), err
+	})
 }
 
 // CancelBooking moves a confirmed or unexpired held booking to cancelled in one
-// conditional UPDATE. ok is false if no row matched.
-func (s *PostgresStore) CancelBooking(ctx context.Context, id uuid.UUID) (b Booking, ok bool, err error) {
-	row, err := s.q.CancelBooking(ctx, id)
-	return conditionalResult(sqlc.GetBookingRow(row), err, id)
+// conditional UPDATE and records booking.cancelled. ok is false if no row matched.
+func (s *PostgresStore) CancelBooking(ctx context.Context, id uuid.UUID) (Booking, bool, error) {
+	return s.transition(ctx, id, events.TypeBookingCancelled, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
+		row, err := q.CancelBooking(ctx, id)
+		return sqlc.GetBookingRow(row), err
+	})
 }
 
-func conditionalResult(row sqlc.GetBookingRow, err error, id uuid.UUID) (Booking, bool, error) {
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return Booking{}, false, nil
-	case err != nil:
-		return Booking{}, false, fmt.Errorf("booking %s: %w", id, err)
-	default:
-		return toBooking(row), true, nil
+func (s *PostgresStore) transition(
+	ctx context.Context, id uuid.UUID, eventType string,
+	update func(*sqlc.Queries) (sqlc.GetBookingRow, error),
+) (b Booking, ok bool, err error) {
+	err = db.WithTx(ctx, s.pool, func(q *sqlc.Queries) error {
+		row, uerr := update(q)
+		switch {
+		case errors.Is(uerr, pgx.ErrNoRows):
+			return nil // not allowed; the service explains why
+		case uerr != nil:
+			return fmt.Errorf("booking %s: %w", id, uerr)
+		}
+		b, ok = toBooking(row), true
+		return emit(ctx, q, eventType, b)
+	})
+	if err != nil {
+		return Booking{}, false, err
 	}
+	return b, ok, nil
+}
+
+// emit records an event about b in the outbox, inside the caller's transaction.
+// OccurredAt is the row's updated_at, i.e. the database's clock at the change.
+func emit(ctx context.Context, q *sqlc.Queries, eventType string, b Booking) error {
+	env, err := events.New(eventType, b.UpdatedAt, events.Booking{
+		BookingID:     b.ID,
+		ProviderID:    b.ProviderID,
+		CustomerID:    b.CustomerID,
+		Start:         b.Start,
+		End:           b.End,
+		Status:        string(b.Status),
+		HoldExpiresAt: b.HoldExpiresAt,
+	})
+	if err != nil {
+		return err
+	}
+	return outbox.Enqueue(ctx, q, b.ID, env)
 }
 
 // GetBooking returns ErrNotFound if id does not exist.
