@@ -1,5 +1,7 @@
-# Local development dependencies. The api and worker binaries run on the host
-# (go run ./cmd/...) and connect to these services on localhost.
+# Local stack. `make up` starts the dependencies; the api and worker then run
+# on the host (make api / make worker) and connect to them on localhost.
+# `make demo` additionally builds the slotd image and runs migrate, api and
+# worker as containers (profile "app").
 # All credentials below are local-only defaults, never used outside this stack.
 name: slotd
 
@@ -78,6 +80,53 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  # --- slotd itself (profile "app": make demo) ---------------------------
+  # One image, three binaries. The admin ports (metrics, pprof) stay inside the
+  # compose network, where Prometheus scrapes them; only the API is published.
+
+  migrate:
+    profiles: [app]
+    build: .
+    image: slotd:local
+    entrypoint: ["/usr/local/bin/migrate"]
+    environment:
+      DATABASE_URL: postgres://slotd:slotd@postgres:5432/slotd?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    profiles: [app]
+    build: .
+    image: slotd:local
+    environment: &app-env
+      DATABASE_URL: postgres://slotd:slotd@postgres:5432/slotd?sslmode=disable&pool_max_conns=32
+      NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      HTTP_ADDR: ":8080"
+      ADMIN_ADDR: ":6060"
+    ports:
+      - "${API_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    profiles: [app]
+    build: .
+    image: slotd:local
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      <<: *app-env
+      ADMIN_ADDR: ":6061"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

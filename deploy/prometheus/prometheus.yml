@@ -12,9 +12,12 @@ scrape_configs:
   # Desktop routes host.docker.internal to the host's loopback. On Linux it
   # reaches the docker bridge instead: set ADMIN_ADDR to the bridge address
   # (e.g. 172.17.0.1:6060), never to a public interface.
+  #
+  # api:6060 / worker:6061 are the same binaries run as containers by
+  # `make demo`. Whichever pair is not running shows as down; that is expected.
   - job_name: slotd-api
     static_configs:
-      - targets: ["host.docker.internal:6060"]
+      - targets: ["host.docker.internal:6060", "api:6060"]
   - job_name: slotd-worker
     static_configs:
-      - targets: ["host.docker.internal:6061"]
+      - targets: ["host.docker.internal:6061", "worker:6061"]
