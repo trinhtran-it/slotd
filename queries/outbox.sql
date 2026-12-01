@@ -43,3 +43,11 @@ WHERE (consumer, message_id) IN (
   WHERE processed_at < now() - make_interval(secs => @older_than_seconds::float8)
   LIMIT @batch_size
 );
+
+-- Backlog for the outbox lag gauge: how many events wait, and how long the
+-- oldest has waited. Reads only the partial index of unpublished rows.
+-- name: OutboxBacklog :one
+SELECT count(*) AS unpublished,
+       COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS lag_seconds
+FROM outbox
+WHERE published_at IS NULL;
