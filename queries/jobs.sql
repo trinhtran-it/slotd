@@ -83,3 +83,17 @@ WHERE id IN (
      OR (status = 'dead' AND finished_at < now() - make_interval(secs => @dead_older_than_seconds::float8))
   LIMIT @batch_size
 );
+
+-- Queue state per kind for the queue-depth gauges. lag_seconds is how long
+-- the most overdue due job has been waiting to be claimed.
+-- name: JobQueueStats :many
+SELECT kind,
+       count(*) FILTER (WHERE status = 'queued' AND run_at <= now()) AS due,
+       count(*) FILTER (WHERE status = 'queued' AND run_at > now()) AS scheduled,
+       count(*) FILTER (WHERE status = 'running') AS running,
+       count(*) FILTER (WHERE status = 'dead') AS dead,
+       COALESCE(EXTRACT(EPOCH FROM max(now() - run_at) FILTER (WHERE status = 'queued' AND run_at <= now())), 0)::float8 AS lag_seconds
+FROM jobs
+WHERE status IN ('queued', 'running', 'dead')
+GROUP BY kind
+ORDER BY kind;

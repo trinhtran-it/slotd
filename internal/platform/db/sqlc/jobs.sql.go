@@ -156,6 +156,57 @@ func (q *Queries) EnqueueJob(ctx context.Context, arg EnqueueJobParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const jobQueueStats = `-- name: JobQueueStats :many
+SELECT kind,
+       count(*) FILTER (WHERE status = 'queued' AND run_at <= now()) AS due,
+       count(*) FILTER (WHERE status = 'queued' AND run_at > now()) AS scheduled,
+       count(*) FILTER (WHERE status = 'running') AS running,
+       count(*) FILTER (WHERE status = 'dead') AS dead,
+       COALESCE(EXTRACT(EPOCH FROM max(now() - run_at) FILTER (WHERE status = 'queued' AND run_at <= now())), 0)::float8 AS lag_seconds
+FROM jobs
+WHERE status IN ('queued', 'running', 'dead')
+GROUP BY kind
+ORDER BY kind
+`
+
+type JobQueueStatsRow struct {
+	Kind       string
+	Due        int64
+	Scheduled  int64
+	Running    int64
+	Dead       int64
+	LagSeconds float64
+}
+
+// Queue state per kind for the queue-depth gauges. lag_seconds is how long
+// the most overdue due job has been waiting to be claimed.
+func (q *Queries) JobQueueStats(ctx context.Context) ([]JobQueueStatsRow, error) {
+	rows, err := q.db.Query(ctx, jobQueueStats)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []JobQueueStatsRow{}
+	for rows.Next() {
+		var i JobQueueStatsRow
+		if err := rows.Scan(
+			&i.Kind,
+			&i.Due,
+			&i.Scheduled,
+			&i.Running,
+			&i.Dead,
+			&i.LagSeconds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const purgeFinishedJobs = `-- name: PurgeFinishedJobs :execrows
 DELETE FROM jobs
 WHERE id IN (

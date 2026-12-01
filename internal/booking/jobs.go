@@ -97,6 +97,9 @@ func (s *PostgresStore) ExpireHold(ctx context.Context, id uuid.UUID) (b Booking
 	if err != nil {
 		return Booking{}, false, err
 	}
+	if ok {
+		outcomes.WithLabelValues(OutcomeExpired).Inc()
+	}
 	return b, ok, nil
 }
 
