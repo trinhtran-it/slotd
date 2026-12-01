@@ -237,6 +237,17 @@ func TestHandlers_Success(t *testing.T) {
 	})
 }
 
+// TestPublicHandler_NoAdminEndpoints: metrics and pprof live on the private
+// admin port only; the public API must not serve them.
+func TestPublicHandler_NoAdminEndpoints(t *testing.T) {
+	h := newTestHandler(&fakeService{}, pinger{})
+	for _, target := range []string{"/metrics", "/debug/pprof/", "/debug/pprof/profile", "/debug/pprof/heap"} {
+		if rr := do(t, h, "GET", target, ""); rr.Code != http.StatusNotFound {
+			t.Errorf("GET %s on the public handler = %d, want 404", target, rr.Code)
+		}
+	}
+}
+
 func TestHealthEndpoints(t *testing.T) {
 	tests := []struct {
 		name       string
