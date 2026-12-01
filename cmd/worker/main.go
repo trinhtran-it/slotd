@@ -3,9 +3,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/trinhtran-it/slotd/internal/booking"
@@ -23,8 +26,10 @@ import (
 	"github.com/trinhtran-it/slotd/internal/platform/config"
 	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/db/sqlc"
+	"github.com/trinhtran-it/slotd/internal/platform/httpx"
 	"github.com/trinhtran-it/slotd/internal/platform/logging"
 	"github.com/trinhtran-it/slotd/internal/platform/natsx"
+	"github.com/trinhtran-it/slotd/internal/platform/telemetry"
 	"github.com/trinhtran-it/slotd/internal/scheduler"
 )
 
@@ -50,6 +55,10 @@ const (
 	kindPurgeJobs            = "purge_jobs"
 )
 
+// defaultAdminAddr serves /metrics and /debug/pprof on loopback only; the api
+// uses :6060, so both run side by side on one host.
+const defaultAdminAddr = "127.0.0.1:6061"
+
 // run starts the relay, the notifier and the scheduler and stops them on
 // SIGINT/SIGTERM: the relay finishes its current batch, the consumer its
 // current message, the scheduler its in-flight jobs (up to SHUTDOWN_TIMEOUT).
@@ -57,11 +66,24 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracing, err := telemetry.Setup(ctx, "slotd-worker", cfg.OTLPEndpoint != "")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if ferr := shutdownTracing(flushCtx); ferr != nil {
+			logger.WarnContext(flushCtx, "flush traces", "err", ferr)
+		}
+	}()
+
 	pool, err := db.NewPool(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	prometheus.MustRegister(db.NewPoolCollector(pool), outbox.NewBacklogCollector(pool), scheduler.NewQueueCollector(pool))
 
 	nc, err := natsx.Connect(cfg.NATSURL, "slotd-worker", logger)
 	if err != nil {
@@ -93,8 +115,15 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 
-	logger.InfoContext(ctx, "worker started")
+	adminAddr := cmp.Or(cfg.AdminAddr, defaultAdminAddr)
+	adminLn, err := net.Listen("tcp", adminAddr)
+	if err != nil {
+		return fmt.Errorf("listen admin %s: %w", adminAddr, err)
+	}
+
+	logger.InfoContext(ctx, "worker started", "admin_addr", adminLn.Addr().String())
 	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return httpx.Serve(gctx, telemetry.NewAdminServer(logger), adminLn, cfg.ShutdownTimeout) })
 	g.Go(func() error { return relay.Run(gctx) })
 	g.Go(func() error { return notifier.Run(gctx) })
 	g.Go(func() error { return sched.Run(gctx) })
