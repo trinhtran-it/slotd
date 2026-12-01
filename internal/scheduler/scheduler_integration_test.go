@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/db/dbtest"
@@ -615,5 +616,49 @@ func BenchmarkScheduler_Throughput(b *testing.B) {
 			}
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "jobs/s")
 		})
+	}
+}
+
+func TestQueueCollector(t *testing.T) {
+	reset(t)
+	_, err := testPool.Exec(t.Context(), `
+		INSERT INTO jobs (kind, status, max_attempts, run_at, locked_by, locked_until) VALUES
+		  ('a', 'queued',  1, now() - interval '30 seconds', NULL, NULL),
+		  ('a', 'queued',  1, now() - interval '5 seconds', NULL, NULL),
+		  ('a', 'queued',  1, now() + interval '1 day', NULL, NULL),
+		  ('a', 'running', 1, now(), 'w', now() + interval '1 minute'),
+		  ('b', 'dead',    1, now(), NULL, NULL),
+		  ('b', 'succeeded', 1, now(), NULL, NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(NewQueueCollector(testPool))
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			key := mf.GetName()
+			for _, l := range m.GetLabel() {
+				key += "," + l.GetValue()
+			}
+			got[key] = m.GetGauge().GetValue()
+		}
+	}
+	want := map[string]float64{
+		"slotd_job_queue_depth,a,due": 2, "slotd_job_queue_depth,a,scheduled": 1,
+		"slotd_job_queue_depth,a,running": 1, "slotd_job_queue_depth,a,dead": 0,
+		"slotd_job_queue_depth,b,dead": 1, "slotd_job_queue_depth,b,due": 0,
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %v, want %v", k, got[k], v)
+		}
+	}
+	if lag := got["slotd_job_queue_lag_seconds,a"]; lag < 30 || lag > 60 {
+		t.Errorf("lag for a = %v, want about 30s (the most overdue due job)", lag)
 	}
 }
