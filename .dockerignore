@@ -1,0 +1,16 @@
+# Only what the build needs goes into the build context.
+.git
+.github
+.claude
+.env
+.env.*
+!.env.example
+PLAN.md
+bin/
+docs/
+loadtest/
+deploy/
+*.out
+*.test
+*.pprof
+coverage.*
