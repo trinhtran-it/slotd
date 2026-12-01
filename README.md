@@ -5,9 +5,10 @@
 A booking engine in Go that guarantees no double bookings under concurrency, with a
 transactional outbox, a Postgres-backed delayed-job scheduler and end-to-end observability.
 
-> **Status:** Phase 4 (scheduler): holds expire on time and confirmed bookings get a
-> reminder 24 h ahead, via a Postgres-backed job queue that survives a worker being
-> `kill -9`'d mid-job. Observability comes next.
+> **Status:** Phase 5 (observability and performance): one trace follows a booking from
+> the HTTP request through the outbox and NATS to the email handler. Prometheus metrics and
+> a Grafana dashboard are included, and the load tests below are measured.
+> Final polish comes next.
 
 ## The proof
 
@@ -28,6 +29,45 @@ partially overlapping holds leave zero overlapping active bookings), 100 concurr
 confirms of one hold (exactly one succeeds), and confirm racing cancel (never ends in an
 illegal state). Why an exclusion constraint, and why `ON CONFLICT DO NOTHING` rather than
 a plain `INSERT`: [ADR-002](docs/adr/002-preventing-double-booking.md), with benchmarks.
+
+## Results
+
+Measured with k6 against the real stack on one laptop (Apple M2; Postgres, NATS and the
+observability stack in Docker; k6 on the same machine). Each figure is the median of 3
+runs from a fresh database. [docs/performance.md](docs/performance.md) has the method,
+ranges, profiles and findings.
+
+| Scenario | DB pool | req/s | p50 | p95 | p99 | Errors |
+|---|---|---|---|---|---|---|
+| Slot listing (read-heavy), 50 VUs | 8 (default) | 2,346 | 19 ms | 33 ms | 57 ms | 0 |
+| Slot listing (read-heavy), 50 VUs | 32 | 3,351 | 13 ms | 26 ms | 43 ms | 0 |
+| Hot slot: 500 VUs fight for one slot | 8 (default) | 1,122 | 426 ms | 591 ms | 693 ms | 0 |
+| Hot slot: 500 VUs fight for one slot | 32 | 1,712 | 270 ms | 410 ms | 465 ms | 0 |
+
+- **Hot slot:** every run ended with exactly **one winner per slot**. Every loser got
+  `409 slot_taken`; there were no 5xx or timeouts.
+- **Pool size:** the pool metrics showed that under contention requests queue for one of 8
+  connections. With 32 connections throughput rises by 53% and p99 drops by a third;
+  beyond that, Postgres becomes the limit. Set it with `pool_max_conns` in `DATABASE_URL`.
+
+| Go benchmark (`availability.Slots`, 31 days of 30-min slots) | before | after | |
+|---|---|---|---|
+| 50 bookings | 125 µs | 20 µs | −84% |
+| 450 bookings | 634 µs | 20 µs | −97% |
+
+What changed: slot × booking overlap tests were replaced by a single sorted sweep, and a
+randomized test checks it against the old code. benchstat output and the trade-off
+(+30 KB allocated per call) are in [docs/performance.md](docs/performance.md#go-benchmark-slot-computation).
+
+**One trace from request to email:** API spans, every SQL query by its sqlc name, the
+relay's publish, then the consumer and the email it sends.
+
+![Jaeger trace: POST /v1/bookings → SQL → publish → process → send email](docs/images/trace-request-to-email.png)
+
+**Dashboard:** `deploy/grafana/dashboards/slotd-overview.json`, provisioned into
+Grafana. The screenshot was taken during the read-heavy run followed by the hot-slot run.
+
+![Grafana: HTTP rate and latency, booking outcomes, outbox lag](docs/images/grafana-overview.png)
 
 ## Quickstart
 
@@ -73,9 +113,10 @@ curl -s -X POST localhost:8080/v1/bookings/$BID/cancel | jq .status
 | API | http://localhost:8080 (`/healthz`, `/readyz`) |
 | Postgres | `postgres://slotd:slotd@localhost:5432/slotd` |
 | NATS | `nats://localhost:4222` (monitor: http://localhost:8222) |
-| Jaeger UI | http://localhost:16686 |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3000 |
+| Jaeger UI | http://localhost:16686 (`make api`/`make worker` export traces) |
+| Prometheus | http://localhost:9090 (scrapes both admin ports) |
+| Grafana | http://localhost:3000 → dashboard "slotd overview" |
+| Admin (private) | api `127.0.0.1:6060`, worker `127.0.0.1:6061`: `/metrics`, `/debug/pprof/` |
 
 Configuration is environment variables only, validated at startup (see `.env.example`).
 
@@ -156,6 +197,18 @@ and whitespace don't matter. A key whose owner crashed is taken over after a 2-m
   stays 09:00–17:00 local on transition days. Boundaries in a skipped hour snap to the
   transition, and a repeated hour is covered both times. Table-driven tests cover Europe/Berlin
   spring-forward and fall-back.
+- **Observability:**
+  - **Tracing:** `otelhttp` and `otelpgx` produce the spans; SQL spans are named after their
+    sqlc query.
+  - **Across processes:** the request's trace context is stored with each outbox row, set as
+    a NATS header by the relay and picked up by the consumer. So one trace spans
+    API → Postgres → relay → NATS → email, and a test checks the parent chain.
+  - **Logs:** carry `trace_id`.
+  - **Metrics:** Prometheus covers HTTP latency per route, booking outcomes
+    (won/conflict/expired/…), outbox lag, job queue depth and lag, job duration, and the DB
+    pool.
+  - **Admin port:** metrics and pprof are served only on a separate loopback port; a test
+    checks that the public port returns 404 for them.
 - **Production basics:** typed config with fail-fast validation, JSON `slog` with request IDs,
   graceful shutdown that drains in-flight requests, liveness vs readiness probes.
 
@@ -168,6 +221,8 @@ make test-int   # + integration tests against real Postgres (testcontainers; nee
 make stress     # the 1000-goroutine proof, 20 runs, -race
 make bench-locking  # ADR-002 benchmarks
 make bench-jobs     # ADR-004 job queue throughput
+make bench      # Go benchmarks (slot computation); compare runs with benchstat
+make load       # k6: read-heavy slot listing + 500-VU hot slot (needs make api, k6)
 make gen        # regenerate sqlc + OpenAPI code after editing queries/ or api/openapi.yaml
 make vuln       # govulncheck
 ```
@@ -185,13 +240,13 @@ internal/events/          event envelope and payloads (shared by producer and co
 internal/outbox/          writer (same-transaction enqueue) + relay to JetStream
 internal/notify/          notification consumer: inbox dedup, retry, DLQ
 internal/scheduler/       delayed-job queue: claim, worker pool, retries, reaper, periodic jobs
-internal/platform/        config, logging, db (+ sqlc), httpx, natsx
+internal/platform/        config, logging, db (+ sqlc), httpx, natsx, telemetry (OTel + admin server)
 migrations/               goose SQL migrations (embedded)
 queries/                  sqlc query files
 api/openapi.yaml          API contract
 deploy/                   Prometheus config, Grafana provisioning and dashboards
 docs/adr/                 architecture decision records
-loadtest/                 k6 scripts
+loadtest/                 k6 scenarios: slot listing, hot slot
 ```
 
 ## Architecture decisions
