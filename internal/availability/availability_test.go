@@ -2,6 +2,8 @@ package availability
 
 import (
 	"errors"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 )
@@ -386,5 +388,53 @@ func TestMerge(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// slotsNaive is the obvious O(slots × busy) definition of Slots, kept as the
+// oracle for the optimized version.
+func slotsNaive(windows []Interval, from, to time.Time, d time.Duration, busy []Interval) []Interval {
+	out := []Interval{}
+	if d <= 0 || !from.Before(to) {
+		return out
+	}
+	span := Interval{Start: from, End: to}
+	for _, w := range windows {
+		for s := w.Start; !s.Add(d).After(w.End); s = s.Add(d) {
+			slot := Interval{Start: s, End: s.Add(d)}
+			if !span.Contains(slot) || slices.ContainsFunc(busy, slot.Overlaps) {
+				continue
+			}
+			out = append(out, slot)
+		}
+	}
+	return out
+}
+
+// TestSlots_MatchesNaive compares Slots with the naive definition on random
+// inputs, including unsorted and overlapping busy intervals and overlapping,
+// unsorted windows.
+func TestSlots_MatchesNaive(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(maxMin int) time.Time { return base.Add(time.Duration(rng.IntN(maxMin)) * time.Minute) }
+	randIntervals := func(n, maxLen int) []Interval {
+		out := make([]Interval, n)
+		for i := range out {
+			s := at(3 * 24 * 60)
+			out[i] = Interval{Start: s, End: s.Add(time.Duration(1+rng.IntN(maxLen)) * time.Minute)}
+		}
+		return out
+	}
+	for i := range 2000 {
+		windows := randIntervals(rng.IntN(6), 600)
+		busy := randIntervals(rng.IntN(20), 180)
+		from, to := at(2*24*60), at(4*24*60)
+		d := time.Duration(5+rng.IntN(90)) * time.Minute
+		got, want := Slots(windows, from, to, d, busy), slotsNaive(windows, from, to, d, busy)
+		if !slices.Equal(got, want) {
+			t.Fatalf("case %d: Slots differs from the naive definition\nwindows %v\nbusy %v\nfrom %s to %s d %s\n got %v\nwant %v",
+				i, windows, busy, from, to, d, got, want)
+		}
 	}
 }
