@@ -115,6 +115,7 @@ func (s *PostgresStore) BusyIntervals(ctx context.Context, providerID uuid.UUID,
 // (including the expirations) is committed.
 func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Duration) (Booking, error) {
 	var out Booking
+	var lazilyExpired int
 	err := db.WithTx(ctx, s.pool, func(q *sqlc.Queries) error {
 		expired, err := q.ExpireLapsedHolds(ctx, sqlc.ExpireLapsedHoldsParams{
 			ProviderID: b.ProviderID, StartAt: b.Start, EndAt: b.End,
@@ -122,6 +123,7 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 		if err != nil {
 			return fmt.Errorf("expire lapsed holds: %w", err)
 		}
+		lazilyExpired = len(expired)
 		for _, row := range expired {
 			// ExpireLapsedHoldsRow and GetBookingRow select the same columns.
 			if err = emit(ctx, q, events.TypeBookingExpired, toBooking(sqlc.GetBookingRow(row))); err != nil {
@@ -149,9 +151,14 @@ func (s *PostgresStore) InsertHold(ctx context.Context, b Booking, ttl time.Dura
 		}
 		return enqueueExpiry(ctx, q, out)
 	})
+	if errors.Is(err, ErrSlotTaken) {
+		outcomes.WithLabelValues(OutcomeConflict).Inc() // the lazy expirations rolled back too
+	}
 	if err != nil {
 		return Booking{}, err
 	}
+	outcomes.WithLabelValues(OutcomeWon).Inc()
+	outcomes.WithLabelValues(OutcomeExpired).Add(float64(lazilyExpired))
 	return out, nil
 }
 
@@ -163,7 +170,7 @@ func (s *PostgresStore) ConfirmHold(ctx context.Context, id uuid.UUID) (Booking,
 	return s.transition(ctx, id, events.TypeBookingConfirmed, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
 		row, err := q.ConfirmHold(ctx, id)
 		return sqlc.GetBookingRow(row), err
-	}, enqueueReminder)
+	}, enqueueReminder, OutcomeConfirmed)
 }
 
 // CancelBooking moves a confirmed or unexpired held booking to cancelled in one
@@ -172,13 +179,14 @@ func (s *PostgresStore) CancelBooking(ctx context.Context, id uuid.UUID) (Bookin
 	return s.transition(ctx, id, events.TypeBookingCancelled, func(q *sqlc.Queries) (sqlc.GetBookingRow, error) {
 		row, err := q.CancelBooking(ctx, id)
 		return sqlc.GetBookingRow(row), err
-	}, nil)
+	}, nil, OutcomeCancelled)
 }
 
 func (s *PostgresStore) transition(
 	ctx context.Context, id uuid.UUID, eventType string,
 	update func(*sqlc.Queries) (sqlc.GetBookingRow, error),
 	then func(context.Context, *sqlc.Queries, Booking) error, // optional, in the same transaction
+	outcome string,
 ) (b Booking, ok bool, err error) {
 	err = db.WithTx(ctx, s.pool, func(q *sqlc.Queries) error {
 		row, uerr := update(q)
@@ -199,6 +207,9 @@ func (s *PostgresStore) transition(
 	})
 	if err != nil {
 		return Booking{}, false, err
+	}
+	if ok {
+		outcomes.WithLabelValues(outcome).Inc()
 	}
 	return b, ok, nil
 }
