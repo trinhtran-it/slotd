@@ -15,10 +15,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/trinhtran-it/slotd/internal/platform/db/sqlc"
 )
+
+var tracer = otel.Tracer("github.com/trinhtran-it/slotd/internal/scheduler")
 
 // Periodic enqueues a job of Kind once per Every-long window, cluster-wide:
 // every scheduler tries, and the window's dedup key lets exactly one insert
@@ -248,10 +254,24 @@ func (s *Scheduler) execute(ctx context.Context, row sqlc.Job) {
 		ID: row.ID, Kind: row.Kind, Payload: row.Payload,
 		Attempt: int(row.Attempts), MaxAttempts: int(row.MaxAttempts),
 	}
+	// Each run is a root span: the work a job does (SQL, events it emits, and
+	// through the outbox the notifications they cause) hangs off it.
+	runCtx, span := tracer.Start(ctx, "job "+job.Kind, trace.WithAttributes(
+		attribute.Int64("job.id", job.ID),
+		attribute.String("job.kind", job.Kind),
+		attribute.Int("job.attempt", job.Attempt),
+	))
 	log := s.logger.With("job_id", job.ID, "kind", job.Kind, "attempt", job.Attempt, "worker_id", s.opts.WorkerID)
 	start := time.Now()
-	err := s.call(ctx, log, job)
+	err := s.call(runCtx, log, job)
 	took := time.Since(start)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "job failed")
+	}
+	span.End()
+	outcome := "succeeded"
+	defer func() { jobDuration.WithLabelValues(job.Kind, outcome).Observe(took.Seconds()) }()
 
 	// The outcome is recorded even if the drain deadline cancelled ctx.
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -265,14 +285,17 @@ func (s *Scheduler) execute(ctx context.Context, row sqlc.Job) {
 		n, dbErr = s.q.CompleteJob(rctx, sqlc.CompleteJobParams{ID: job.ID, WorkerID: s.opts.WorkerID})
 		log.InfoContext(rctx, "job succeeded", "took", took)
 	case ctx.Err() != nil:
+		outcome = "released"
 		n, dbErr = s.q.ReleaseJob(rctx, sqlc.ReleaseJobParams{
 			ID: job.ID, WorkerID: s.opts.WorkerID, LastError: truncate("interrupted by shutdown: " + err.Error()),
 		})
 		log.WarnContext(rctx, "job interrupted by shutdown; released", "err", err)
 	case IsPermanent(err) || job.Attempt >= job.MaxAttempts:
+		outcome = "dead"
 		n, dbErr = s.q.BuryJob(rctx, sqlc.BuryJobParams{ID: job.ID, WorkerID: s.opts.WorkerID, LastError: truncate(err.Error())})
 		log.ErrorContext(rctx, "job dead", "err", err, "permanent", IsPermanent(err))
 	default:
+		outcome = "retry"
 		delay := backoff(job.Attempt, s.opts.BackoffBase, s.opts.BackoffMax, randv2.Int64N)
 		n, dbErr = s.q.RetryJob(rctx, sqlc.RetryJobParams{
 			ID: job.ID, WorkerID: s.opts.WorkerID, LastError: truncate(err.Error()), DelaySeconds: delay.Seconds(),
