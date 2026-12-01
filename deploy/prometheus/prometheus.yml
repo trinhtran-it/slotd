@@ -7,7 +7,14 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
-  # slotd api/worker admin ports are added in Phase 5, e.g.:
-  # - job_name: slotd-api
-  #   static_configs:
-  #     - targets: ["host.docker.internal:9091"]
+  # The api and worker binaries run on the host (make api / make worker) and
+  # serve /metrics on their private admin ports, bound to 127.0.0.1. Docker
+  # Desktop routes host.docker.internal to the host's loopback. On Linux it
+  # reaches the docker bridge instead: set ADMIN_ADDR to the bridge address
+  # (e.g. 172.17.0.1:6060), never to a public interface.
+  - job_name: slotd-api
+    static_configs:
+      - targets: ["host.docker.internal:6060"]
+  - job_name: slotd-worker
+    static_configs:
+      - targets: ["host.docker.internal:6061"]
