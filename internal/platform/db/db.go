@@ -6,8 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib" // database/sql driver "pgx", used by goose
@@ -30,6 +32,9 @@ func NewPool(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", redact(err))
 	}
+	// Queries become child spans of the caller's span, named after the sqlc
+	// query. Without a recording parent span (background polling) no span is made.
+	cfg.ConnConfig.Tracer = queryTracer{otelpgx.NewTracer(otelpgx.WithSpanNameFunc(QueryName), otelpgx.WithDisableAcquireTracer())}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
@@ -49,6 +54,51 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(q *sqlc.Queries) er
 	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		return fn(sqlc.New(tx))
 	})
+}
+
+// queryTracer exposes only otelpgx's query, batch and copy hooks. pgx would
+// also call its prepare hook, giving every query a second, nested span of the
+// same name; the query span already covers the prepare round trip. Pool
+// acquire waits are left to the pool metrics (PoolCollector).
+type queryTracer struct{ t *otelpgx.Tracer }
+
+func (q queryTracer) TraceQueryStart(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return q.t.TraceQueryStart(ctx, c, d)
+}
+
+func (q queryTracer) TraceQueryEnd(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryEndData) {
+	q.t.TraceQueryEnd(ctx, c, d)
+}
+
+func (q queryTracer) TraceBatchStart(ctx context.Context, c *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	return q.t.TraceBatchStart(ctx, c, d)
+}
+
+func (q queryTracer) TraceBatchQuery(ctx context.Context, c *pgx.Conn, d pgx.TraceBatchQueryData) {
+	q.t.TraceBatchQuery(ctx, c, d)
+}
+
+func (q queryTracer) TraceBatchEnd(ctx context.Context, c *pgx.Conn, d pgx.TraceBatchEndData) {
+	q.t.TraceBatchEnd(ctx, c, d)
+}
+
+func (q queryTracer) TraceCopyFromStart(ctx context.Context, c *pgx.Conn, d pgx.TraceCopyFromStartData) context.Context {
+	return q.t.TraceCopyFromStart(ctx, c, d)
+}
+
+func (q queryTracer) TraceCopyFromEnd(ctx context.Context, c *pgx.Conn, d pgx.TraceCopyFromEndData) {
+	q.t.TraceCopyFromEnd(ctx, c, d)
+}
+
+// QueryName names a statement for traces: the sqlc query name from its
+// "-- name: InsertHold :one" header, or else the SQL verb ("SELECT").
+func QueryName(sql string) string {
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(sql), "-- name: "); ok {
+		if name, _, found := strings.Cut(rest, " "); found && name != "" {
+			return name
+		}
+	}
+	return otelpgx.SQLOperationName(context.Background(), sql)
 }
 
 // Migrate applies all pending embedded migrations.

@@ -1,5 +1,7 @@
 // Package logging builds the process's slog JSON logger and lets request-scoped
-// attributes (request ID, later trace ID) ride along in the context.
+// attributes (request ID) ride along in the context. Records made with a
+// context carrying a sampled OpenTelemetry span also get trace_id and span_id,
+// so a log line leads to its trace in Jaeger.
 //
 // Code logs with the *Context methods (logger.InfoContext(ctx, ...)); the handler
 // adds whatever attributes WithAttrs stored in ctx. Loggers are passed
@@ -10,6 +12,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ctxKey struct{}
@@ -34,6 +38,9 @@ type contextHandler struct{ slog.Handler }
 func (h contextHandler) Handle(ctx context.Context, r slog.Record) error {
 	if attrs, ok := ctx.Value(ctxKey{}).([]slog.Attr); ok {
 		r.AddAttrs(attrs...)
+	}
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		r.AddAttrs(slog.String("trace_id", sc.TraceID().String()), slog.String("span_id", sc.SpanID().String()))
 	}
 	return h.Handler.Handle(ctx, r)
 }
