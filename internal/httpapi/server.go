@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/trinhtran-it/slotd/internal/availability"
 	"github.com/trinhtran-it/slotd/internal/booking"
@@ -78,7 +79,14 @@ func NewHandler(svc Service, db Pinger, idem idempotency.Store, logger *slog.Log
 		},
 	})
 
-	return httpx.Chain(mux, httpx.RequestID, httpx.AccessLog(logger), httpx.Recover(logger))
+	// otelhttp is outermost: it starts the request span (continuing an incoming
+	// traceparent) that everything below, down to each SQL query, hangs off.
+	// Metrics renames that span to the matched route.
+	traced := func(next http.Handler) http.Handler {
+		return otelhttp.NewHandler(next, "http.server",
+			otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }))
+	}
+	return httpx.Chain(mux, traced, httpx.RequestID, httpx.AccessLog(logger), httpx.Metrics, httpx.Recover(logger))
 }
 
 // CreateProvider handles POST /v1/providers.
