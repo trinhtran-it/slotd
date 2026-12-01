@@ -69,3 +69,24 @@ func EnsureStreams(ctx context.Context, js jetstream.JetStream) error {
 	}
 	return nil
 }
+
+// HeaderCarrier adapts nats.Header to OpenTelemetry's TextMapCarrier, to
+// carry trace context in message headers. NATS headers are case-sensitive, so
+// keys are kept exactly as the propagator writes them ("traceparent");
+// propagation.HeaderCarrier would canonicalize them to "Traceparent".
+type HeaderCarrier nats.Header
+
+// Get returns the value for key.
+func (c HeaderCarrier) Get(key string) string { return nats.Header(c).Get(key) }
+
+// Set sets key to value.
+func (c HeaderCarrier) Set(key, value string) { nats.Header(c).Set(key, value) }
+
+// Keys lists the header keys.
+func (c HeaderCarrier) Keys() []string {
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	return keys
+}
