@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/trinhtran-it/slotd/internal/events"
 	"github.com/trinhtran-it/slotd/internal/platform/db"
@@ -368,4 +371,43 @@ func countRows(t *testing.T, query string) int64 {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestBacklogCollector(t *testing.T) {
+	reset(t)
+	c := NewBacklogCollector(testPool)
+	if err := testutil.CollectAndCompare(c, strings.NewReader(`
+# HELP slotd_outbox_unpublished Outbox rows not yet published.
+# TYPE slotd_outbox_unpublished gauge
+slotd_outbox_unpublished 0
+`), "slotd_outbox_unpublished"); err != nil {
+		t.Fatal(err)
+	}
+
+	enqueue(t, 3)
+	if _, err := testPool.Exec(t.Context(), `UPDATE outbox SET created_at = now() - interval '90 seconds' WHERE published_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := testutil.CollectAndCompare(c, strings.NewReader(`
+# HELP slotd_outbox_unpublished Outbox rows not yet published.
+# TYPE slotd_outbox_unpublished gauge
+slotd_outbox_unpublished 3
+`), "slotd_outbox_unpublished"); err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == "slotd_outbox_lag_seconds" {
+			if lag := mf.GetMetric()[0].GetGauge().GetValue(); lag < 90 || lag > 120 {
+				t.Fatalf("lag = %v, want about 90s", lag)
+			}
+			return
+		}
+	}
+	t.Fatal("no slotd_outbox_lag_seconds")
 }

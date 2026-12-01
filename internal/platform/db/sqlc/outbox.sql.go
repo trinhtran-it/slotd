@@ -119,6 +119,27 @@ func (q *Queries) MarkOutboxPublished(ctx context.Context, ids []int64) error {
 	return err
 }
 
+const outboxBacklog = `-- name: OutboxBacklog :one
+SELECT count(*) AS unpublished,
+       COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS lag_seconds
+FROM outbox
+WHERE published_at IS NULL
+`
+
+type OutboxBacklogRow struct {
+	Unpublished int64
+	LagSeconds  float64
+}
+
+// Backlog for the outbox lag gauge: how many events wait, and how long the
+// oldest has waited. Reads only the partial index of unpublished rows.
+func (q *Queries) OutboxBacklog(ctx context.Context) (OutboxBacklogRow, error) {
+	row := q.db.QueryRow(ctx, outboxBacklog)
+	var i OutboxBacklogRow
+	err := row.Scan(&i.Unpublished, &i.LagSeconds)
+	return i, err
+}
+
 const purgeInbox = `-- name: PurgeInbox :execrows
 DELETE FROM inbox
 WHERE (consumer, message_id) IN (

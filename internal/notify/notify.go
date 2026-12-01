@@ -26,6 +26,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/trinhtran-it/slotd/internal/events"
 	"github.com/trinhtran-it/slotd/internal/platform/db"
@@ -57,12 +61,17 @@ type Sender interface {
 // LogSender is the mock email channel: it logs the notification.
 type LogSender struct{ Logger *slog.Logger }
 
-// Send logs n.
+// Send logs n, under a span standing in for the call to an email provider.
 func (s LogSender) Send(ctx context.Context, n Notification) error {
+	ctx, span := tracer.Start(ctx, "send email", trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("notification.subject", n.Subject)))
+	defer span.End()
 	s.Logger.InfoContext(ctx, "notification sent (mock email)",
 		"event_id", n.EventID, "booking_id", n.BookingID, "customer_id", n.CustomerID, "subject", n.Subject)
 	return nil
 }
+
+var tracer = otel.Tracer("github.com/trinhtran-it/slotd/internal/notify")
 
 // Options tune the consumer. Zero values take the defaults.
 type Options struct {
@@ -144,7 +153,24 @@ func (c *Consumer) handle(ctx context.Context, msg jetstream.Msg) {
 	log := c.logger.With("consumer", c.opts.Name, "subject", msg.Subject(),
 		"stream_seq", meta.Sequence.Stream, "delivery", meta.NumDelivered)
 
+	// Continue the trace from the publisher (and so from the request that
+	// caused the event), carried in the message headers.
+	ctx = otel.GetTextMapPropagator().Extract(ctx, natsx.HeaderCarrier(msg.Headers()))
+	ctx, span := tracer.Start(ctx, "process "+msg.Subject(),
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", msg.Subject()),
+			attribute.String("messaging.consumer.group.name", c.opts.Name),
+			attribute.Int64("messaging.nats.delivery", int64(meta.NumDelivered)), //nolint:gosec // small count
+		))
+	defer span.End()
+
 	err = c.process(ctx, msg.Data())
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "processing failed")
+	}
 	switch {
 	case err == nil:
 		if ackErr := msg.DoubleAck(ctx); ackErr != nil {
