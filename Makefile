@@ -33,12 +33,12 @@ up: ## Start local dependencies (Postgres, NATS, Jaeger, Prometheus, Grafana)
 	docker compose up -d --wait
 
 .PHONY: down
-down: ## Stop local dependencies (keeps volumes)
-	docker compose down
+down: ## Stop the stack, including demo containers (keeps volumes)
+	docker compose --profile app down
 
 .PHONY: reset
-reset: ## Stop local dependencies and delete their volumes
-	docker compose down -v
+reset: ## Stop the stack and delete its volumes
+	docker compose --profile app down -v
 
 .PHONY: migrate
 migrate: ## Apply database migrations
@@ -68,6 +68,15 @@ test: ## Run unit tests with the race detector
 test-int: ## Run unit + integration tests (needs Docker for testcontainers)
 	go test -race -count=1 -tags=integration ./...
 
+# Coverage of internal/ by unit + integration tests, excluding generated code
+# (sqlc, oapi-codegen) and test helpers.
+.PHONY: cover
+cover: ## Unit + integration tests with coverage; writes coverage.out and prints the total
+	go test -race -count=1 -tags=integration -covermode=atomic -coverpkg=./internal/... -coverprofile=coverage.raw ./...
+	grep -v -E '/internal/platform/db/sqlc/|/internal/httpapi/api\.gen\.go|/dbtest/|/natstest/' coverage.raw > coverage.out
+	@rm -f coverage.raw
+	@go tool cover -func=coverage.out | tail -1
+
 .PHONY: bench
 bench: ## Run benchmarks (pure code; see bench-locking for database ones)
 	go test -run='^$$' -bench=. -benchmem ./...
@@ -94,6 +103,11 @@ load: ## k6 load tests against a running api (make api): read-heavy slot listing
 	k6 run loadtest/slots.js
 	ulimit -n 10240 && k6 run loadtest/hot_slot.js
 
+.PHONY: image
+image: ## Build the slotd image (distroless, non-root; api, worker, migrate)
+	docker build -t slotd:local .
+
 .PHONY: demo
-demo: ## Run the end-to-end demo (Phase 6)
-	@echo "demo: the scripted demo is added in Phase 6" >&2; exit 1
+demo: ## Build the image, run migrate + api + worker in Docker, then the scripted end-to-end demo (after make up)
+	docker compose --profile app up -d --build migrate api worker
+	./scripts/demo.sh
