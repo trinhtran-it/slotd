@@ -6,11 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/trinhtran-it/slotd/internal/platform/db"
 	"github.com/trinhtran-it/slotd/internal/platform/db/sqlc"
@@ -123,7 +129,7 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 		for _, row := range rows {
 			m, err := toMessage(row)
 			if err == nil {
-				err = r.pub.Publish(ctx, m)
+				err = r.publish(ctx, m)
 			}
 			if err != nil {
 				pubErr = fmt.Errorf("publish outbox %d (%s): %w", row.ID, row.Topic, err)
@@ -140,10 +146,40 @@ func (r *Relay) RelayBatch(ctx context.Context) (int, error) {
 		published = len(done)
 		return nil
 	})
+	if err == nil {
+		publishedTotal.Add(float64(published))
+	}
 	if err != nil {
 		return 0, err
 	}
 	return published, pubErr
+}
+
+var tracer = otel.Tracer("github.com/trinhtran-it/slotd/internal/outbox")
+
+// publish sends m under a producer span that continues the trace stored with
+// the row (the request that wrote the event), and passes this span's context
+// on in the message headers, so the consumer's span becomes its child.
+func (r *Relay) publish(ctx context.Context, m Message) error {
+	prop := otel.GetTextMapPropagator()
+	ctx = prop.Extract(ctx, propagation.MapCarrier(m.Headers))
+	ctx, span := tracer.Start(ctx, "publish "+m.Subject,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", m.Subject),
+			attribute.String("messaging.message.id", m.DedupID()),
+		))
+	defer span.End()
+
+	m.Headers = maps.Clone(m.Headers)
+	prop.Inject(ctx, propagation.MapCarrier(m.Headers))
+	err := r.pub.Publish(ctx, m)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "publish failed")
+	}
+	return err
 }
 
 func toMessage(row sqlc.ClaimOutboxRow) (Message, error) {
