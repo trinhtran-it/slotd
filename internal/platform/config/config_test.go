@@ -32,18 +32,21 @@ func TestLoad_Defaults(t *testing.T) {
 
 func TestLoad_Overrides(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"DATABASE_URL":     "postgresql://localhost/db",
-		"HTTP_ADDR":        "127.0.0.1:9000",
-		"LOG_LEVEL":        "debug",
-		"SHUTDOWN_TIMEOUT": "30s",
-		"HOLD_TTL":         "5m",
-		"JOB_CONCURRENCY":  "16",
+		"DATABASE_URL":                "postgresql://localhost/db",
+		"HTTP_ADDR":                   "127.0.0.1:9000",
+		"LOG_LEVEL":                   "debug",
+		"SHUTDOWN_TIMEOUT":            "30s",
+		"HOLD_TTL":                    "5m",
+		"JOB_CONCURRENCY":             "16",
+		"ADMIN_ADDR":                  ":7000",
+		"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
 	if cfg.HTTPAddr != "127.0.0.1:9000" || cfg.LogLevel != slog.LevelDebug ||
-		cfg.ShutdownTimeout != 30*time.Second || cfg.HoldTTL != 5*time.Minute || cfg.JobConcurrency != 16 {
+		cfg.ShutdownTimeout != 30*time.Second || cfg.HoldTTL != 5*time.Minute || cfg.JobConcurrency != 16 ||
+		cfg.AdminAddr != ":7000" || cfg.OTLPEndpoint != "http://localhost:4318" {
 		t.Fatalf("Load() = %+v", cfg)
 	}
 }
@@ -67,15 +70,18 @@ func TestLoad_Invalid(t *testing.T) {
 		{
 			name: "reports every problem at once",
 			env: map[string]string{
-				"DATABASE_URL":     "postgres://localhost/db",
-				"HTTP_ADDR":        "8080",
-				"LOG_LEVEL":        "loud",
-				"SHUTDOWN_TIMEOUT": "soon",
-				"HOLD_TTL":         "1s",
-				"NATS_URL":         "http://nats",
-				"JOB_CONCURRENCY":  "0",
+				"DATABASE_URL":                "postgres://localhost/db",
+				"HTTP_ADDR":                   "8080",
+				"LOG_LEVEL":                   "loud",
+				"SHUTDOWN_TIMEOUT":            "soon",
+				"HOLD_TTL":                    "1s",
+				"NATS_URL":                    "http://nats",
+				"JOB_CONCURRENCY":             "0",
+				"ADMIN_ADDR":                  "6060",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "localhost:4318",
 			},
-			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL", "NATS_URL", "JOB_CONCURRENCY"},
+			wantMsg: []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "HOLD_TTL", "NATS_URL", "JOB_CONCURRENCY",
+				"ADMIN_ADDR", "OTEL_EXPORTER_OTLP_ENDPOINT"},
 		},
 	}
 	for _, tt := range tests {
