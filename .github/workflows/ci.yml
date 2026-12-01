@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # go.mod declares the minimum (1.25); CI builds with the latest stable release
+  # go.mod declares the minimum (1.26); CI builds with the latest stable release
   # so govulncheck sees a patched standard library.
   GO_VERSION: stable
   GOLANGCI_LINT_VERSION: v2.15.0 # keep in sync with local install
@@ -40,15 +40,51 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
       - run: go test -race -count=1 ./...
 
+  # Unit + integration tests (testcontainers: Docker is preinstalled on ubuntu
+  # runners) under the race detector, with coverage of internal/.
   test-int:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # only used on main, to publish the coverage badge
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-      - run: make test-int # testcontainers: Docker is preinstalled on ubuntu runners
+      - run: make cover
+      - name: Coverage summary
+        run: |
+          total=$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}')
+          echo "COVERAGE=${total%\%}" >> "$GITHUB_ENV"
+          echo "### Coverage of internal/ (unit + integration): $total" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish coverage badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/publish-coverage-badge.sh "$COVERAGE"
+
+  # Builds the production image and runs the scripted demo against it: the
+  # image, the migrate step and the compose wiring are tested end to end.
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: make image
+      - name: Check image runs as non-root
+        run: |
+          user=$(docker image inspect -f '{{.Config.User}}' slotd:local)
+          [ "$user" = "nonroot:nonroot" ] || { echo "image runs as '$user'"; exit 1; }
+          echo "### Image: $(docker image inspect -f '{{.Size}}' slotd:local | awk '{printf "%.1f MB", $1/1e6}'), user $user" >> "$GITHUB_STEP_SUMMARY"
+      - name: End-to-end demo against the image
+        run: |
+          docker compose up -d --wait postgres nats jaeger
+          make demo
+      - name: Container logs
+        if: failure()
+        run: docker compose --profile app logs --no-color migrate api worker | tail -n 300
 
   vuln:
     needs: test
