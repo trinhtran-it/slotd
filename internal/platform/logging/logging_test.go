@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"testing"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestContextAttrsAreLogged(t *testing.T) {
@@ -24,6 +26,31 @@ func TestContextAttrsAreLogged(t *testing.T) {
 		if rec[k] != want {
 			t.Errorf("record[%q] = %v, want %q", k, rec[k], want)
 		}
+	}
+}
+
+func TestTraceIDsAreLogged(t *testing.T) {
+	var buf bytes.Buffer
+	logger := New(&buf, slog.LevelInfo)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{0xab}, SpanID: trace.SpanID{0xcd}, TraceFlags: trace.FlagsSampled,
+	})
+	logger.InfoContext(trace.ContextWithSpanContext(t.Context(), sc), "in a span")
+	logger.InfoContext(t.Context(), "no span")
+
+	lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	var inSpan, noSpan map[string]any
+	if err := json.Unmarshal(lines[0], &inSpan); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(lines[1], &noSpan); err != nil {
+		t.Fatal(err)
+	}
+	if inSpan["trace_id"] != sc.TraceID().String() || inSpan["span_id"] != sc.SpanID().String() {
+		t.Fatalf("record in span = %v", inSpan)
+	}
+	if _, ok := noSpan["trace_id"]; ok {
+		t.Fatalf("record without span has trace_id: %v", noSpan)
 	}
 }
 

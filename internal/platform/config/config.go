@@ -23,6 +23,13 @@ type Config struct {
 	ShutdownTimeout time.Duration // SHUTDOWN_TIMEOUT, default 15s
 	HoldTTL         time.Duration // HOLD_TTL, how long a held booking blocks a slot, default 10m
 	JobConcurrency  int           // JOB_CONCURRENCY, jobs a worker runs at once, default 4 (worker)
+	// AdminAddr is ADMIN_ADDR, the private address serving /metrics and
+	// /debug/pprof. Empty means the binary's default (api 127.0.0.1:6060,
+	// worker 127.0.0.1:6061). Never expose it publicly.
+	AdminAddr string
+	// OTLPEndpoint is OTEL_EXPORTER_OTLP_ENDPOINT. Traces are exported only
+	// when it is set; the exporter reads it (and the other OTEL_* variables) itself.
+	OTLPEndpoint string
 }
 
 // Load reads configuration through getenv (os.Getenv in production) and
@@ -53,6 +60,19 @@ func Load(getenv func(string) string) (Config, error) {
 		NATSURL:         get("NATS_URL", "nats://localhost:4222"),
 		ShutdownTimeout: dur("SHUTDOWN_TIMEOUT", "15s", time.Second, 5*time.Minute),
 		HoldTTL:         dur("HOLD_TTL", "10m", time.Minute, 24*time.Hour),
+	}
+
+	cfg.AdminAddr = getenv("ADMIN_ADDR")
+	if cfg.AdminAddr != "" {
+		if _, _, err := net.SplitHostPort(cfg.AdminAddr); err != nil {
+			errs = append(errs, fmt.Errorf("ADMIN_ADDR: %q must be host:port", cfg.AdminAddr))
+		}
+	}
+	cfg.OTLPEndpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if cfg.OTLPEndpoint != "" {
+		if u, err := url.Parse(cfg.OTLPEndpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("OTEL_EXPORTER_OTLP_ENDPOINT: must be an http:// or https:// URL"))
+		}
 	}
 
 	rawConc := get("JOB_CONCURRENCY", "4")
