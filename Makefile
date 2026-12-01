@@ -10,6 +10,9 @@ endif
 
 DATABASE_URL ?= postgres://slotd:slotd@localhost:5432/slotd?sslmode=disable
 export DATABASE_URL
+# Local runs export traces to the Jaeger in docker compose (unset to disable).
+OTEL_EXPORTER_OTLP_ENDPOINT ?= http://localhost:4318
+export OTEL_EXPORTER_OTLP_ENDPOINT
 
 # Pinned tool versions. Tools run via `go run pkg@version` so they stay out of go.mod.
 GOOSE_VERSION       := v3.30.2
@@ -87,8 +90,9 @@ vuln: ## Scan dependencies and stdlib for known vulnerabilities
 	$(GOVULNCHECK) ./...
 
 .PHONY: load
-load: ## Run k6 load tests (Phase 5)
-	@echo "load: k6 scenarios are added in Phase 5 (loadtest/)" >&2; exit 1
+load: ## k6 load tests against a running api (make api): read-heavy slot listing, then the 500-VU hot slot
+	k6 run loadtest/slots.js
+	ulimit -n 10240 && k6 run loadtest/hot_slot.js
 
 .PHONY: demo
 demo: ## Run the end-to-end demo (Phase 6)
