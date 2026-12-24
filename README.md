@@ -10,6 +10,20 @@ transactional outbox, a Postgres-backed delayed-job scheduler and end-to-end obs
 > a Grafana dashboard are included, and the load tests below are measured.
 > Final polish comes next.
 
+## Design notes
+
+- **Business rule:** one booking per slot, enforced by a PostgreSQL exclusion constraint
+  and conditional updates.
+- **Domain events:** every state change writes its event to an outbox table in the same
+  transaction, so an event is never lost. The broker drops repeats by message ID, and the
+  consumer records each event ID it has handled, so a redelivered event has no effect.
+- **Failures:** consumers retry with backoff, then move the event to a dead-letter queue
+  instead of blocking or dropping it.
+- **Proof:** 1,000 concurrent requests for one slot give exactly one winner, verified 20
+  times under Go's race detector (below).
+
+Details in [How it works](#how-it-works) and the [architecture decisions](#architecture-decisions).
+
 ## The proof
 
 1000 goroutines released at the same instant try to hold the same slot. Exactly one wins;
